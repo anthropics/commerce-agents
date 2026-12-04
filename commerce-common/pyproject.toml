@@ -20,7 +20,7 @@ dependencies = [
 
 [project.optional-dependencies]
 # The optional modules: commerce_common.agent_sdk and commerce_common.mcp_server.
-sdk = ["claude-agent-sdk>=0.2.139", "mcp>=1.2"]
+sdk = ["claude-agent-sdk>=0.2.172", "mcp>=1.2"]
 mcp = ["mcp>=1.2"]
 # This repo's own verification loop and its runnable examples. scripts/install.sh and CI
 # install [examples] through requirements.txt and the test tools through requirements-dev.txt;

@@ -112,6 +112,12 @@ def test_skills_dir_selects_the_indexed_and_materialized_skills(tmp_path, monkey
     assert default.system_prompt == build_system_prompt(default_config(), load_skill_registry())
 
 
+def test_user_text_goes_to_the_model_as_written():
+    options, _ = make_options()
+    assert options.verbatim_prompts is True
+    assert options.env["CLAUDE_CODE_DISABLE_FILE_MENTIONS"] == "1"
+
+
 def test_default_surface_has_no_subagents_and_closes_on_the_chips_round():
     options, _ = make_options()
     assert options.agents is None

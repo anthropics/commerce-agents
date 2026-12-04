@@ -92,6 +92,8 @@ way `agent.py` does.
   `options.effort`).
 - **No stray context.** `make_options` stops the CLI from loading any `CLAUDE.md` above the
   working directory.
+- **Messages go as written.** `make_options` sets `verbatim_prompts` and turns file mentions
+  off, so the CLI sends user text to the model unchanged.
 - **Platform selection.** The CLI's environment; see [`docs/deployment.md`](../../docs/deployment.md).
 
 ## Tests
