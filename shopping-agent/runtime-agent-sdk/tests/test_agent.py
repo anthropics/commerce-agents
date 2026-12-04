@@ -40,6 +40,12 @@ def test_skills_dir_selects_the_indexed_and_materialized_skills(tmp_path, monkey
     assert default.system_prompt == build_system_prompt(default_config(), load_skill_registry())
 
 
+def test_user_text_goes_to_the_model_as_written():
+    options, _ = make_options()
+    assert options.verbatim_prompts is True
+    assert options.env["CLAUDE_CODE_DISABLE_FILE_MENTIONS"] == "1"
+
+
 def test_config_gated_tools_register_and_allowlist_in_lockstep():
     """Under "dontAsk", a registered tool missing from allowed_tools is refused on every call."""
     config = default_config().model_copy(update={"enable_disclosures": True})

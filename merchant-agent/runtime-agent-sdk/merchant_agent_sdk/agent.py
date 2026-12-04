@@ -130,7 +130,12 @@ def make_options(
         cwd=RUNTIME_ROOT,
         # The project source is on for the skills directory; keep the CLI from also
         # loading any CLAUDE.md above cwd into the agent's context.
-        env={"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1"},
+        env={
+            "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
+            "CLAUDE_CODE_DISABLE_FILE_MENTIONS": "1",
+        },
+        # With file mentions off, this sends user text to the model as written.
+        verbatim_prompts=True,
         agents=(
             {ANALYSIS_AGENT_NAME: build_analysis_agent(config)} if config.enable_analysis else None
         ),

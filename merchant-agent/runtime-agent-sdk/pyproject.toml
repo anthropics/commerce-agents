@@ -16,7 +16,7 @@ authors = [{ name = "Anthropic" }]
 dependencies = [
   "commerce-common==0.1.0.dev0",
   "merchant-agent-core==0.1.0.dev0",
-  "claude-agent-sdk>=0.2.139",
+  "claude-agent-sdk>=0.2.172",
   "mcp>=1.2",
 ]
 
