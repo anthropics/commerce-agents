@@ -127,19 +127,24 @@ class MemoryWriteRejected(ValueError):
     """The candidate fact matched the write filter; the message never carries the value."""
 
 
+# An underscore is a separator in all of these, because keys are stored with underscores.
 DEFAULT_BLOCKED_PATTERNS: tuple[str, ...] = (
     # Nine or more digits, optionally split the way cards, account numbers, national ids,
-    # and phone numbers are written (spaces, dashes, dots, parentheses). Dates, prices, and
-    # sizes stay shorter.
-    r"(?:\d[ .()-]{0,2}){8}\d",
+    # and phone numbers are written (spaces, dashes, dots, parentheses). Prices and sizes
+    # stay shorter, and a run stops at a calendar date ("2026-12-20 2 adults").
+    r"(?<!\d)(?:(?!(?:19|20)\d\d-[01]\d-[0-3]\d(?!-?\d))\d[ _.()-]{0,2}){8}\d",
     # IBAN-shaped account identifiers.
-    r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b",
+    r"(?i)(?<![^\W_])[a-z]{2}\d{2}[a-z0-9]{11,30}(?![^\W_])",
+    # Document numbers: one or two letters followed by six to eight digits, the shape of
+    # passport, licence, and national ID numbers. Catalog ids keep a separator (AR-1606)
+    # and order references a longer prefix, so neither matches.
+    r"(?i)(?<![^\W_])[a-z]{1,2}\d{6,8}(?![^\W_])",
     # Email addresses.
     r"[^\s@]+@[^\s@]+\.[A-Za-z]{2,}",
 )
 
 MEMORY_WRITE_REJECTED_TEXT = (
-    "Not saved: memory holds preferences and standing rules, never account, card, or "
+    "Not saved: memory holds preferences and standing rules, never account, card, ID, or "
     "contact identifiers."
 )
 
@@ -269,19 +274,20 @@ def render_memory_block(facts: list[MemoryFact]) -> str:
 
 
 class InMemoryMemoryStore:
-    """Ephemeral store for tests and single-process demos."""
+    """Ephemeral store for tests and single-process demos; facts are copied in and out,
+    so a caller mutating one never changes what is stored."""
 
     def __init__(self) -> None:
         self._data: dict[str, dict[str, MemoryFact]] = {}
         self._purges: dict[str, int] = {}
 
     async def get_facts(self, subject_id: str) -> list[MemoryFact]:
-        return list(self._data.get(subject_id, {}).values())
+        return [fact.model_copy(deep=True) for fact in self._data.get(subject_id, {}).values()]
 
     async def upsert_facts(self, subject_id: str, facts: list[MemoryFact]) -> None:
         bucket = self._data.setdefault(subject_id, {})
         for fact in facts:
-            bucket[fact.key] = fact
+            bucket[fact.key] = fact.model_copy(deep=True)
 
     async def search_facts(self, subject_id: str, query: str) -> list[MemoryFact]:
         return match_facts(await self.get_facts(subject_id), query)
@@ -607,14 +613,16 @@ class MemoryRuntime:
     async def save(
         self, subject_id: str, session_id: str, tool_input: dict[str, Any]
     ) -> ToolOutcome:
-        """The ``save_memory`` tool."""
+        """The ``save_memory`` tool. The executor has checked ``category`` against the
+        enum; left out or empty, the fact is a preference."""
         if not self.enabled or self.store is None:
             return ToolOutcome(MEMORY_DISABLED_TEXT)
+        category = tool_input.get("category")
         try:
             fact = self.validate(
                 str(tool_input.get("key", "")),
                 str(tool_input.get("value", "")),
-                str(tool_input.get("category", "preference")),
+                str(category) if category else None,
                 source_session_id=session_tag(session_id),
             )
         except MemoryWriteRejected as rejected:

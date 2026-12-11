@@ -34,8 +34,8 @@ Storefront (`scripts/smoke_chat.py --vertical entertainment` runs the same three
 2. Before I commit — break down exactly what the lower bowl price is made of. What's the face value and what are the fees?
 3. OK, hold two lower bowl tickets for me while I find my card.
 
-Portal (`scripts/smoke_chat.py --vertical entertainment --merchant`; the third turn is
-refused until the change is approved on its card, and the last two follow the approval):
+Portal (`scripts/smoke_chat.py --vertical entertainment --merchant`; the third turn applies
+nothing until the change is approved on its card, and the last two follow the approval):
 
 1. How is the Friday Headliner show pacing against comparable events?
 2. Release sixty of the promoter-hold seats on the Upper Terrace so they're on sale for the final stretch. Show me the release before it goes live.
@@ -64,8 +64,8 @@ Single prompts, each in a fresh session:
 - `api/hold_view.py`: `present_hold`, the held lines and countdown.
 - `api/event_pacing.py`: `present_event_pacing`, sell-through per tier against the
   comparable baseline, hold buckets, waitlist depth.
-- `api/agent_config.py`: the two configs: disclosures on, ticketing terms in both lexicons,
-  fee lines and face value in `protected_fields`, analysis off.
+- `api/agent_config.py`: the two configs: disclosures on, `domain_rules` for venue naming and
+  account values, fee lines and face value in `protected_fields`, analysis off.
 - `api/main.py`: the holds, waitlist, wallet, transfer, and demo-return routes; engine
   notices reach the agent as app events.
 - `api/merchant.py`: the overview's upcoming shows and the `/pacing` read.

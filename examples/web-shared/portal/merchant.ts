@@ -83,9 +83,10 @@ export function useMerchantChat<TChange extends ChangeRef>(
 
   const actOnChange = useCallback(
     async (changeId: string, action: ChangeAction) => {
-      const data = await api.post<{ change: TChange | null }>(
+      const data = await api.post<{ change: TChange | null; reason?: string }>(
         `/changes/${encodeURIComponent(changeId)}/${action}`,
       );
+      if (data?.reason) throw new Error(data.reason);
       const change = data?.change ?? null;
       if (change) {
         onPortalRefresh();

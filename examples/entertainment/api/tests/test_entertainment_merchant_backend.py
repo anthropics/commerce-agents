@@ -250,6 +250,19 @@ async def test_price_at_or_below_the_fee_sum_is_refused(merchant, backend, opera
     assert backend.products["AT-TIX-101-TER"].price == 54.5
 
 
+async def test_a_price_under_the_reported_floor_is_refused(merchant, backend, operator_session):
+    # The terrace's floor is 1.05 × (15.50 fees + 68% of the 39.00 face) = 44.12; a move
+    # inside the percentage cap can still land under it.
+    context = await merchant.get_pricing_context(operator_session, "AT-TIX-101-TER")
+    assert context.min_price == 44.12
+    with pytest.raises(ChangeNotApplicable, match="below the floor of 44.12"):
+        await merchant.stage_price_update(
+            operator_session, [PriceUpdateItem(listing_id="AT-TIX-101-TER", new_price=43.61)]
+        )
+    assert await merchant.get_pending_changes(operator_session) == []
+    assert backend.products["AT-TIX-101-TER"].price == 54.5
+
+
 async def test_applied_price_move_keeps_the_fee_breakdown_summing(
     merchant, backend, operator_session
 ):

@@ -52,8 +52,8 @@ ANALYSIS_AGENT_ADAPTER = """\
 In this deployment, run_analysis is not a tool: delegate the analysis to the
 `run-analysis` subagent instead, passing the question and what you expect back. It runs
 in its own context with read-only access to the store's data and returns computed
-findings — quote them, never recompute or restate its numbers from memory. The rule
-above about when an analysis is (and is not) worth running applies unchanged."""
+findings. The rule above about when an analysis is worth running, and how to report
+its findings, applies unchanged."""
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +75,7 @@ def build_analysis_agent(config: MerchantAgentConfig) -> AgentDefinition:
         prompt=prompt,
         tools=[mcp_tool_name(name) for name in ANALYSIS_READ_TOOLS],
         model=config.analysis_model,
+        effort=config.thinking_effort,
     )
 
 
@@ -112,7 +113,7 @@ def make_options(
     skills_root = SKILLS_DIR if skills_dir is None else skills_dir
     skills = load_skill_registry(skills_root)
     toolset = MerchantToolset(
-        backend=backend or load_mock_backend(),
+        backend=backend or load_mock_backend(config),
         config=config,
         session=MerchantSessionContext(
             session_id=session_id, merchant_id=merchant_id, operator=operator
@@ -140,9 +141,11 @@ def make_options(
             {ANALYSIS_AGENT_NAME: build_analysis_agent(config)} if config.enable_analysis else None
         ),
         model=config.model,
+        # The same effort the Messages API runtime sends; None leaves the CLI's default.
+        effort=config.thinking_effort,
         max_turns=max_turns,
         permission_mode="dontAsk",
-        hooks=close_on_presentation_hook(toolset, config.close_on_presentation),
+        hooks=close_on_presentation_hook(toolset, config.closes_on_presentation),
     )
     return options, toolset
 

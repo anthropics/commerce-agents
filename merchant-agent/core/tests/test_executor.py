@@ -1,6 +1,8 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
 
+import json
+
 import pytest
 from pydantic import BaseModel
 
@@ -16,7 +18,7 @@ from merchant_agent.gates import (
     check_apply_change,
     check_listing_provenance,
 )
-from merchant_agent.serialization import SEARCH_EMPTY_HEADER
+from merchant_agent.serialization import SEARCH_EMPTY_HEADER, inventory_alert_summary
 from merchant_agent.tools.registry import build_tools
 
 
@@ -152,6 +154,67 @@ async def test_empty_listing_search_carries_no_match_sentinel(executor, backend,
     assert '"result_count": 0' in fenced
 
 
+def synthetic_alerts(total: int) -> list[InventoryAlert]:
+    """Every third alert is a slow mover and every fifth sits at zero stock."""
+    return [
+        InventoryAlert(
+            listing_id=f"L-8{n:02d}",
+            title=f"Linen napkin set, dye lot {n}",
+            kind="slow_mover" if n % 3 == 0 else "low_stock",
+            stock=0 if n % 5 == 0 else 2,
+            threshold=6,
+            sales_last_30d=9,
+        )
+        for n in range(total)
+    ]
+
+
+def fenced_json(text: str):
+    body = text.removeprefix(MERCHANT_FENCE.open + "\n").removesuffix("\n" + MERCHANT_FENCE.close)
+    return json.loads(body)
+
+
+async def test_inventory_alerts_carry_counts_ahead_of_the_rows(executor, backend, monkeypatch):
+    async def three(*args, **kwargs):
+        return synthetic_alerts(3)
+
+    monkeypatch.setattr(backend, "get_inventory_alerts", three)
+    result = await executor.execute("get_inventory_alerts", {})
+    assert not result.is_error
+    payload = fenced_json(result.result_text)
+    assert list(payload) == ["counts", "alerts"]
+    assert payload["counts"] == {"total": 3, "low_stock": 2, "out_of_stock": 0, "slow_movers": 1}
+    assert [row["listing_id"] for row in payload["alerts"]] == ["L-800", "L-801", "L-802"]
+
+    async def nothing(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(backend, "get_inventory_alerts", nothing)
+    empty = fenced_json((await executor.execute("get_inventory_alerts", {})).result_text)
+    assert empty == {"note": "No inventory alerts right now."}
+
+
+async def test_inventory_alert_counts_describe_the_whole_list_when_rows_are_cut(
+    backend, config, skills, session, state, monkeypatch
+):
+    many = synthetic_alerts(55)
+
+    async def crowded(*args, **kwargs):
+        return many
+
+    monkeypatch.setattr(backend, "get_inventory_alerts", crowded)
+    capped = config.model_copy(update={"max_fenced_chars": 600})
+    executor = MerchantToolExecutor(
+        backend=backend, config=capped, skills=skills, session=session, state=state
+    )
+    text = (await executor.execute("get_inventory_alerts", {})).result_text
+    assert "[truncated]" in text and text.count("listing_id") < len(many)
+    counts = inventory_alert_summary(many)["counts"]
+    assert counts == {"total": 55, "low_stock": 36, "out_of_stock": 7, "slow_movers": 19}
+    head = json.dumps({"counts": counts})[:-1]
+    assert text.startswith(f"{MERCHANT_FENCE.open}\n{head}, ")
+
+
 async def test_hostile_review_content_is_neutralized(executor):
     await executor.execute("search_listings", {"query": "tote"})
     result = await executor.execute("get_listing", {"listing_id": "L-203"})
@@ -191,6 +254,79 @@ async def test_invalid_arguments_name_the_field_instead_of_generic_failure(execu
     assert result.is_error
     assert "objective" in result.result_text
     assert "temporarily unavailable" not in result.result_text
+
+
+@pytest.mark.parametrize(
+    ("units", "issue"),
+    [
+        ({}, "a restock needs a quantity of at least 1"),
+        ({"quantity": True}, "a restock needs a quantity of at least 1"),
+        ({"quantity": 0}, "Input should be greater than or equal to 1"),
+    ],
+)
+async def test_a_restock_without_units_is_invalid_and_stages_nothing(
+    executor, backend, state, units, issue
+):
+    await executor.execute("search_listings", {"query": "planter"})
+    result = await executor.execute(
+        "stage_inventory_action", {"items": [{"listing_id": "L-202", "action": "restock", **units}]}
+    )
+    assert result.is_error
+    assert result.result_text == (
+        f"stage_inventory_action arguments were invalid — items.0.quantity: {issue}. Adjust "
+        "and call it again."
+    )
+    assert not state.seen_changes and not backend.ledger.pending()
+    paused = await executor.execute(
+        "stage_inventory_action", {"items": [{"listing_id": "L-202", "action": "pause", **units}]}
+    )
+    assert not paused.is_error and state.seen_changes
+
+
+@pytest.mark.parametrize(
+    ("starts", "ends", "issue"),
+    [
+        ("2026-10-12", "2026-10-05", "ends: 2026-10-05 is before starts 2026-10-12"),
+        ("next tuesday", "2026-10-05", "starts: not an ISO date (YYYY-MM-DD)"),
+        ("2026-10-05", "20261012", "ends: not an ISO date (YYYY-MM-DD)"),
+    ],
+)
+async def test_a_promotion_window_inverted_or_not_iso_is_invalid_and_stages_nothing(
+    executor, backend, state, starts, ends, issue
+):
+    await executor.execute("search_listings", {"query": "planter"})
+    draft = {"name": "Planter week", "listing_ids": ["L-202"], "discount_pct": 10}
+    result = await executor.execute("stage_promotion", {**draft, "starts": starts, "ends": ends})
+    assert result.is_error
+    assert result.result_text == (
+        f"stage_promotion arguments were invalid — {issue}. Adjust and call it again."
+    )
+    assert not state.seen_changes and not backend.ledger.pending()
+    same_day = await executor.execute(
+        "stage_promotion", {**draft, "starts": "2026-10-12", "ends": "2026-10-12"}
+    )
+    assert not same_day.is_error
+
+
+async def test_an_inverted_campaign_window_is_invalid_and_stages_nothing(executor, backend, state):
+    draft = {"name": "Planter fortnight", "budget": 400}
+    result = await executor.execute(
+        "stage_campaign", {**draft, "starts": "2026-10-12", "ends": "2026-10-05"}
+    )
+    assert result.is_error
+    assert result.result_text == (
+        "stage_campaign arguments were invalid — ends: 2026-10-05 is before starts "
+        "2026-10-12. Adjust and call it again."
+    )
+    assert not state.seen_changes and not backend.ledger.pending()
+    for window in (
+        {},
+        {"starts": "", "ends": ""},
+        {"starts": "2026-10-12"},
+        {"starts": "2026-10-05", "ends": "2026-10-12"},
+    ):
+        staged = await executor.execute("stage_campaign", {**draft, **window})
+        assert not staged.is_error
 
 
 async def test_a_backends_own_validation_error_is_a_backend_failure(executor, backend, monkeypatch):
@@ -238,15 +374,44 @@ async def test_stringified_items_array_is_coerced(executor):
     assert not result.is_error
 
 
-async def test_garbage_fields_string_is_refused(executor):
+async def test_fields_or_items_in_the_wrong_shape_are_named_and_empty_ones_stage_nothing(
+    executor, state
+):
     await executor.execute("search_listings", {"query": "planter"})
     await executor.execute("get_listing", {"listing_id": "L-202"})
-    result = await executor.execute(
-        "stage_listing_update",
-        {"listing_id": "L-202", "fields": "not json at all"},
-    )
-    assert result.is_error
-    assert "No fields to change." in result.result_text
+    for tool, arguments, text in (
+        (
+            "stage_listing_update",
+            {"listing_id": "L-202", "fields": "not json at all"},
+            "stage_listing_update arguments were invalid — fields: Input should be a valid "
+            "dictionary. Adjust and call it again.",
+        ),
+        ("stage_listing_update", {"listing_id": "L-202", "fields": {}}, "No fields to change."),
+        ("stage_listing_update", {"listing_id": "L-202"}, "No fields to change."),
+        (
+            "stage_price_update",
+            {"items": "L-202"},
+            "stage_price_update arguments were invalid — items: Input should be a valid list. "
+            "Adjust and call it again.",
+        ),
+        (
+            "stage_price_update",
+            {"items": ["L-202"]},
+            "stage_price_update arguments were invalid — items.0: Input should be a valid "
+            "dictionary or instance of PriceUpdateItem. Adjust and call it again.",
+        ),
+        (
+            "stage_inventory_action",
+            {"items": {"listing_id": "L-202", "action": "restock", "quantity": 5}},
+            "stage_inventory_action arguments were invalid — items: Input should be a valid "
+            "list. Adjust and call it again.",
+        ),
+        ("stage_price_update", {"items": "[]"}, "No price changes to stage."),
+        ("stage_inventory_action", {}, "No inventory actions to stage."),
+    ):
+        result = await executor.execute(tool, arguments)
+        assert result.is_error and result.result_text == text
+    assert not state.seen_changes
 
 
 async def test_verbose_staging_note_is_trimmed_with_an_ellipsis(executor, state):
@@ -306,6 +471,12 @@ async def test_over_length_listing_field_is_refused(executor, config):
     )
     assert result.is_error
     assert str(config.max_listing_field_chars) in result.result_text
+    # Under the cap as written, over it once its markers are replaced.
+    grows = "<human>" * (config.max_listing_field_chars // 7)
+    result = await executor.execute(
+        "stage_listing_update", {"listing_id": "L-202", "fields": {"long_description": grows}}
+    )
+    assert result.is_error and str(config.max_listing_field_chars) in result.result_text
 
 
 async def test_fence_markers_in_model_authored_fields_are_neutralized_before_staging(
@@ -620,7 +791,7 @@ async def test_present_metrics_enriches_from_the_session_snapshot(executor, stat
     assert metrics["conversion_rate"]["value"] == state.latest_snapshot.conversion_rate
 
 
-async def test_present_metrics_without_grounding_is_refused(executor):
+async def test_present_metrics_with_no_resolvable_pick_is_refused(executor):
     result = await executor.execute("present_metrics", {"picks": [{"metric": "sales"}]})
     assert result.is_error
     assert "get_business_snapshot" in result.result_text

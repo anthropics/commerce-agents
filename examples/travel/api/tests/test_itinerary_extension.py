@@ -1,14 +1,13 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
 
-from commerce_common.presentation import invalid_payload_prefix
 from travel.api.itinerary import build_itinerary_extension
 
 
 async def test_invalid_payload_is_a_soft_error(executor):
     result = await executor.execute("present_itinerary", {"title": "x" * 200, "days": []})
     assert result.is_error
-    assert result.result_text.startswith(invalid_payload_prefix("present_itinerary"))
+    assert result.result_text.startswith("present_itinerary arguments were invalid — ")
 
 
 async def test_enrichment_resolves_only_provenance_seen_products(executor):

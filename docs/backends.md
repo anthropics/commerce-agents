@@ -101,7 +101,7 @@ product  P-88  "Trail Tee"                 {"product_id": "P-88", "title": "Trai
 
 - A price or availability computed per request (a nightly rate for searched dates, a fare
   for a party size, a seat). The request's dimensions arrive as search filters and the
-  record returned is a quote for that context. The travel example prices stays this way. A
+  record returned is a quote for that context. The travel example prices its stays this way. A
   booking engine whose room types are stocked and priced apart may still list them as
   variants of a property.
 - Siblings that differ in more than their option values (ticket tiers with their own
@@ -136,8 +136,8 @@ family against it.
 
 **Out of stock.** When `add_to_cart` names a variant that exists but cannot be bought, raise
 `Unavailable` with a message of ids only: what is out, and which sibling variants are in
-stock. The executor relays it and nothing is written. The retail and telecom examples do
-this. Use `NotOffered` and the `enable_*` switches for things the store does not sell at all.
+stock. The executor relays it and nothing is written. The retail, travel, and telecom examples
+do this. Use `NotOffered` and the `enable_*` switches for things the store does not sell at all.
 
 ## Step 5: Apply merchant writes to families
 
@@ -149,8 +149,15 @@ this. Use `NotOffered` and the `enable_*` switches for things the store does not
 | Promotion | Either | Expands to one line per variant, each with its own before and after; each counts toward the items-per-change limit |
 | Content edit | Either | Edits shared content; a backend whose variants share the family's content fields refuses those fields on a variant, as the retail example does |
 
-If your domain prices under another field name (a nightly rate, a fare), add it to
+If your domain's price field has another name (a nightly rate, a fare), add that name to
 `price_bearing_fields` on the merchant config, or the price cap is not checked.
+
+A price update below the floor is refused; a promotion that takes an item below its floor is
+staged with a note naming the item and the floor, since a clearance below cost is a decision
+the operator may make knowingly. Pass each target's `PricingContext` as `pricing=` when
+staging so the ledger can write that note. At apply, pass the ledger a `live_value` lookup that
+returns an item's current value, so a change staged against a value that has since moved is
+refused at apply, with a note to re-stage it from the current value.
 
 ## Step 6: Return `None` for figures your platform cannot supply
 
@@ -175,7 +182,7 @@ channel that reports no revenue.
   at one price, and a weighted blanket whose description states the rule for choosing a
   weight.
 - Telecom catalog: a phone by storage and color, with an installment per variant.
-- Fixtures author variants compactly under their family; the shared loader fills in the rest
+- The fixtures list each variant compactly under its family; the shared loader fills in the rest
   and derives the options. The wire shape is what the details tool returns.
 - Retail and telecom `merchant_inventory.json` hold the matching variant rows; the retail
   merchant context shows `limitations`; the entertainment example shows a fixed-order flow.

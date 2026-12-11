@@ -25,7 +25,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PYTHON = sys.executable
 EXAMPLES = REPO_ROOT / "examples"
-NEXT = EXAMPLES / "node_modules" / ".bin" / "next"
+WEB_BIN = EXAMPLES / "node_modules" / ".bin"
 VERTICALS = ("retail", "travel", "telecom", "entertainment")
 
 
@@ -44,9 +44,18 @@ class Step:
     def run(self) -> bool:
         started = time.perf_counter()
         merged_env = {**os.environ, **(self.env or {})}
-        result = subprocess.run(
-            self.cmd, cwd=self.cwd, env=merged_env, capture_output=True, text=True
-        )
+        try:
+            result = subprocess.run(
+                self.cmd,
+                cwd=self.cwd,
+                env=merged_env,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+        except FileNotFoundError as missing:  # no bash on this machine
+            self.passed, self.tail = False, str(missing)
+            return False
         self.duration = time.perf_counter() - started
         self.passed = result.returncode == 0
         output = (result.stdout + result.stderr).strip()
@@ -55,6 +64,8 @@ class Step:
 
 
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--live", action="store_true", help="include steps that call the Anthropic API"
@@ -86,12 +97,12 @@ def main() -> int:
     ]
 
     if not args.skip_web:
-        if shutil.which("npm"):
-            if not NEXT.exists():
+        if npm := shutil.which("npm"):  # the full path runs npm.cmd on Windows
+            if shutil.which("next", path=str(WEB_BIN)) is None:
                 steps.append(
                     Step(
                         "web workspace deps (npm ci)",
-                        ["npm", "ci", "--no-audit", "--no-fund"],
+                        [npm, "ci", "--no-audit", "--no-fund"],
                         cwd=EXAMPLES,
                     )
                 )
@@ -100,7 +111,7 @@ def main() -> int:
                     steps.append(
                         Step(
                             f"{vertical} {app} (next build)",
-                            [str(NEXT), "build"],
+                            [npm, "run", "build"],
                             cwd=EXAMPLES / vertical / app,
                         )
                     )

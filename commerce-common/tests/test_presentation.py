@@ -32,26 +32,21 @@ def test_suggestions_payload_sanitizes_and_rejects_a_list_that_sanitizes_away():
     assert payload.suggestions == ["y" * 79 + "…", "Add to cart", "Compare the top two"]
     with pytest.raises(ValidationError):
         PresentSuggestionsPayload.model_validate({"suggestions": ["a", "b", "c", "d", "e"]})
-    with pytest.raises(ValidationError, match="empty after sanitization"):
+    with pytest.raises(ValidationError, match="empty after sanitization") as raised:
         PresentSuggestionsPayload.model_validate({"suggestions": ["\u200b\ufeff", "\x00\x01 "]})
+    (error,) = raised.value.errors()
+    assert error["loc"] == ("suggestions",) and not error["msg"].startswith("Value error")
 
 
 async def test_component_without_a_hook_renders_the_payload_as_sent():
     spec = PresentationComponent(name="present_x", component="x", payload_model=_Payload)
-    outcome = await run_presentation(spec, {"ident": "a"}, _context(), "Displayed.")
+    outcome = await run_presentation(spec, _Payload(ident="a"), _context(), "Displayed.")
     assert outcome.result_text == "Displayed."
     (event,) = outcome.events
     assert event.type == "ui" and event.data == {
         "component": "x",
         "payload": {"ident": "a", "suggestions": []},
     }
-
-
-async def test_invalid_payload_is_an_error_naming_the_tool():
-    spec = PresentationComponent(name="present_x", component="x", payload_model=_Payload)
-    outcome = await run_presentation(spec, {}, _context(), "Displayed.")
-    assert outcome.is_error and outcome.result_text.startswith("Invalid present_x payload:")
-    assert outcome.events == []
 
 
 async def test_hook_notes_join_the_result_text_and_the_payload_renders_as_enriched():
@@ -67,7 +62,7 @@ async def test_hook_notes_join_the_result_text_and_the_payload_renders_as_enrich
         description="d",
         input_schema={"type": "object"},
     )
-    outcome = await run_presentation(spec, {"ident": "a"}, _context(), "Displayed.")
+    outcome = await run_presentation(spec, _Payload(ident="a"), _context(), "Displayed.")
     assert outcome.result_text == "Displayed. Skipped b."
     assert outcome.events[0].data == {"component": "x", "payload": {"ident": "a", "rows": [1, 2]}}
 
@@ -87,7 +82,7 @@ async def test_hook_refusals_map_onto_held_or_error(raised, is_error, blocked):
     spec = PresentationComponent(
         name="present_x", component="x", payload_model=_Payload, enrich=enrich
     )
-    outcome = await run_presentation(spec, {"ident": "a"}, _context(), "Displayed.")
+    outcome = await run_presentation(spec, _Payload(ident="a"), _context(), "Displayed.")
     assert outcome.result_text == str(raised)
     assert (outcome.is_error, outcome.blocked) == (is_error, blocked)
     assert outcome.events == []

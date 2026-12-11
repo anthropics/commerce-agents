@@ -25,6 +25,7 @@ import contextlib
 import importlib.util
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -34,12 +35,9 @@ import time
 import urllib.request
 from pathlib import Path
 
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(line_buffering=True)
-
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES_DIR = REPO_ROOT / "examples"
-NEXT = EXAMPLES_DIR / "node_modules" / ".bin" / "next"
+WEB_BIN = EXAMPLES_DIR / "node_modules" / ".bin"
 
 VERTICALS: dict[str, dict[str, object]] = {
     "retail": {
@@ -144,14 +142,20 @@ def ensure_python_deps(install: bool) -> None:
     subprocess.run([sys.executable, "-m", "pip", "install", "-r", str(requirements)], check=True)
 
 
+def next_cli() -> str | None:
+    """The workspace's Next.js launcher, or None until ``npm ci`` has installed it."""
+    return shutil.which("next", path=str(WEB_BIN))
+
+
 def ensure_web_deps(install: bool) -> None:
     """The eight web apps share one npm workspace at examples/, installed once."""
-    if NEXT.exists():
+    if next_cli():
         return
     if not install:
         sys.exit(f"{EXAMPLES_DIR}/node_modules missing — run `npm ci` in {EXAMPLES_DIR} first.")
     print(f"{YELLOW}Installing the web workspace (first run)…{RESET}")
-    result = subprocess.run(["npm", "ci", "--no-audit", "--no-fund"], cwd=EXAMPLES_DIR)
+    npm = shutil.which("npm") or "npm"  # the full path runs npm.cmd on Windows
+    result = subprocess.run([npm, "ci", "--no-audit", "--no-fund"], cwd=EXAMPLES_DIR)
     if result.returncode:
         sys.exit(f"npm ci failed (see above); fix the registry, or run it in {EXAMPLES_DIR}.")
 
@@ -164,7 +168,30 @@ def spawn(command: list[str], cwd: Path, env: dict[str, str] | None = None) -> s
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         start_new_session=True,  # each child owns a process group, so shutdown takes its tree
+        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0,
     )
+
+
+def end_process_groups(processes: list[subprocess.Popen], timeout: float) -> None:
+    """Signal every live child's process group to exit, wait up to ``timeout`` seconds
+    for all of them, then kill any that remain."""
+    live = [process for process in processes if process.poll() is None]
+    for process in live:
+        with contextlib.suppress(OSError):
+            if sys.platform == "win32":
+                process.send_signal(signal.CTRL_BREAK_EVENT)
+            else:
+                os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+    deadline = time.monotonic() + timeout
+    for process in live:
+        try:
+            process.wait(timeout=max(0.1, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(OSError):
+                if sys.platform == "win32":
+                    process.kill()
+                else:
+                    os.killpg(os.getpgid(process.pid), signal.SIGKILL)
 
 
 def start_api(vertical: str, port: int, federated: bool) -> subprocess.Popen:
@@ -186,10 +213,13 @@ def start_api(vertical: str, port: int, federated: bool) -> subprocess.Popen:
 
 
 def start_web(app_dir: Path, port: int, api_port: int, prod: bool) -> subprocess.Popen:
+    launcher = next_cli()
+    if launcher is None:
+        sys.exit(f"next is not installed under {WEB_BIN} — run `npm ci` in {EXAMPLES_DIR}.")
     env = {**os.environ, "NEXT_PUBLIC_API_URL": f"http://localhost:{api_port}"}
     if prod:
-        subprocess.run([str(NEXT), "build"], cwd=app_dir, check=True, env=env)
-    return spawn([str(NEXT), "start" if prod else "dev", "--port", str(port)], app_dir, env)
+        subprocess.run([launcher, "build"], cwd=app_dir, check=True, env=env)
+    return spawn([launcher, "start" if prod else "dev", "--port", str(port)], app_dir, env)
 
 
 def reset_persisted_memory(vertical: str) -> str:
@@ -248,6 +278,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
     args = build_parser().parse_args()
 
     def terminate(signum: int, frame: object) -> None:
@@ -341,17 +373,7 @@ def main() -> int:
         print("\nShutting down…")
         return 0
     finally:
-        for _, process in processes:
-            if process.poll() is None:
-                with contextlib.suppress(ProcessLookupError, PermissionError):
-                    os.killpg(os.getpgid(process.pid), signal.SIGTERM)
-        deadline = time.monotonic() + 10
-        for _, process in processes:
-            try:
-                process.wait(timeout=max(0.1, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                with contextlib.suppress(ProcessLookupError, PermissionError):
-                    os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+        end_process_groups([process for _, process in processes], timeout=10)
 
 
 if __name__ == "__main__":

@@ -38,12 +38,12 @@ idna==3.18
 jiter==0.16.0
 jsonschema==4.26.0
 jsonschema-specifications==2025.9.1
-mcp==1.29.0
+mcp==1.30.0
 pycparser==3.0
 pydantic==2.13.4
 pydantic-core==2.46.4
 pydantic-settings==2.15.0
-pyjwt==2.13.0
+pyjwt==2.15.1
 python-dotenv==1.2.2
 python-multipart==0.0.32
 pyyaml==6.0.3
@@ -54,4 +54,5 @@ sse-starlette==3.4.8
 starlette==1.6.0
 typing-extensions==4.16.0
 typing-inspection==0.4.4
+tzdata==2026.3; sys_platform == "win32"
 uvicorn==0.52.3

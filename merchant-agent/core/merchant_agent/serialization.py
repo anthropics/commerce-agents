@@ -8,6 +8,7 @@ resolve through get_listing). Only the count varies."""
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Sequence
 from typing import Any
 
@@ -102,3 +103,19 @@ def alert_record(alert: InventoryAlert) -> dict[str, Any]:
     if not row.get("option_values"):
         row.pop("option_values", None)
     return row
+
+
+def inventory_alert_summary(alerts: list[InventoryAlert]) -> dict[str, Any]:
+    """The get_inventory_alerts result. ``counts`` comes first: the fence cap can cut
+    ``alerts`` short, and the model still needs totals for the backend's whole list.
+    ``out_of_stock`` counts the low-stock alerts at zero units."""
+    if not alerts:
+        return {"note": "No inventory alerts right now."}
+    kinds = Counter(alert.kind for alert in alerts)
+    counts = {
+        "total": len(alerts),
+        "low_stock": kinds["low_stock"],
+        "out_of_stock": sum(alert.stock == 0 for alert in alerts if alert.kind == "low_stock"),
+        "slow_movers": kinds["slow_mover"],
+    }
+    return {"counts": counts, "alerts": [alert_record(alert) for alert in alerts]}

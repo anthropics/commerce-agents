@@ -9,6 +9,8 @@ import asyncio
 from datetime import UTC, datetime
 from typing import cast
 
+import pytest
+
 from commerce_common.types import PROVENANCE_CAP
 from shopping_agent import (
     Cart,
@@ -28,6 +30,7 @@ from shopping_agent.gates import (
     check_options,
     check_provenance,
     gated_add_to_cart,
+    gated_update_cart_item,
     options_error,
     provenance_error,
     remember_order_items,
@@ -78,6 +81,34 @@ def test_check_provenance_clears_after_products_are_seen():
     assert check_provenance(state, "p-1") is None
 
 
+def test_an_order_line_registers_an_unseen_id_but_never_replaces_a_catalog_record():
+    state = ShoppingSessionState()
+    catalog = Product(
+        product_id="p-1", title="Thing", price=29.0, brand="ACME", image_url="/img/p-1.jpg"
+    )
+    state.remember_products([catalog, Product(product_id="p-5", title="Other", price=5.0)])
+    remember_order_items(
+        state,
+        [
+            Order(
+                order_id="o-2",
+                status=OrderStatus.DELIVERED,
+                placed_at=datetime(2026, 3, 1, tzinfo=UTC),
+                # p-1 was bought at an older price; p-2 has not been seen this session.
+                items=[
+                    OrderItem(product_id="p-1", title="Thing", quantity=1, price=24.0),
+                    OrderItem(product_id="p-2", title="Gadget", quantity=2, price=12.0),
+                ],
+                total=48.0,
+            )
+        ],
+    )
+    assert state.seen_products["p-1"] == catalog
+    assert state.seen_products["p-2"].price == 12.0 and check_provenance(state, "p-2") is None
+    # The order read renewed p-1, so it now outlives p-5 under the provenance cap.
+    assert list(state.seen_products) == ["p-5", "p-1", "p-2"]
+
+
 class _AsyncCartBackend:
     """A cart store that yields to the event loop on every read and write."""
 
@@ -100,6 +131,130 @@ class _AsyncCartBackend:
                 CartItem(product_id=product_id, title="Thing", price=9.0, quantity=quantity)
             )
         return self._cart.model_copy(deep=True)
+
+
+class _RecountingCartBackend(_AsyncCartBackend):
+    """A store that books its own count for a line, the way a stay books its planned
+    nights or a plan takes one line: ``count(requested)`` is what it writes."""
+
+    def __init__(self, count) -> None:
+        super().__init__()
+        self._count = count
+
+    async def add_to_cart(
+        self, session: ShoppingSessionContext, product_id: str, quantity: int
+    ) -> Cart:
+        return await super().add_to_cart(session, product_id, self._count(quantity))
+
+    async def update_cart_item(
+        self, session: ShoppingSessionContext, product_id: str, quantity: int
+    ) -> Cart:
+        await asyncio.sleep(0)
+        for item in self._cart.items:
+            if item.product_id == product_id:
+                item.quantity = self._count(quantity)
+        return self._cart.model_copy(deep=True)
+
+
+def _cart_call(backend, config):
+    session = ShoppingSessionContext(session_id=f"s-{id(backend)}", user_id="u-1")
+    state = ShoppingSessionState()
+    state.remember_products([Product(product_id="p-1", title="Thing", price=9.0)])
+
+    async def call(gate, quantity: int):
+        outcome = await gate(
+            backend=cast(StorefrontBackend, backend),
+            config=config,
+            session=session,
+            state=state,
+            product_id="p-1",
+            quantity=quantity,
+        )
+        return outcome, (await backend.get_cart(session)).items
+
+    return call
+
+
+async def test_a_line_the_backend_writes_past_the_cap_is_set_back_and_reported():
+    # The store books 30 units for a small ask (30 planned nights) and takes a larger
+    # one as given; under a cap of 50 the line stands, under 24 the gate sets it back.
+    def thirty_nights(quantity: int) -> int:
+        return 30 if quantity < 24 else quantity
+
+    call = _cart_call(
+        _RecountingCartBackend(thirty_nights), ShoppingAgentConfig(max_quantity_per_item=50)
+    )
+    added, (line,) = await call(gated_add_to_cart, 1)
+    assert line.quantity == 30 and added.result_text == (
+        "Added p-1; the store set its cart line to 30. Cart now has 30 item(s), subtotal "
+        "270.00 USD."
+    )
+    call = _cart_call(
+        _RecountingCartBackend(thirty_nights), ShoppingAgentConfig(max_quantity_per_item=24)
+    )
+    added, (line,) = await call(gated_add_to_cart, 1)
+    assert line.quantity == 24 and added.result_text == (
+        "Added p-1; the store set its cart line to 24 (capped at the per-item limit of 24). "
+        "Cart now has 24 item(s), subtotal 216.00 USD."
+    )
+    updated, (line,) = await call(gated_update_cart_item, 5)
+    assert line.quantity == 24 and updated.result_text == (
+        "The store set the cart line to 24, not 5 (capped at the per-item limit of 24). "
+        "Cart now has 24 item(s), subtotal 216.00 USD."
+    )
+
+
+async def test_an_add_the_backend_will_not_set_back_is_reported_as_written():
+    class RefusesTheSetBack(_RecountingCartBackend):
+        async def update_cart_item(self, session, product_id, quantity):
+            raise RuntimeError("the booking cannot be shortened")
+
+    call = _cart_call(
+        RefusesTheSetBack(lambda quantity: 30), ShoppingAgentConfig(max_quantity_per_item=24)
+    )
+    added, (line,) = await call(gated_add_to_cart, 1)
+    assert line.quantity == 30 and not added.is_error
+    assert added.result_text.startswith("Added p-1; the store set its cart line to 30. ")
+    assert [event.type for event in added.events] == ["cart_update"]
+
+
+@pytest.mark.parametrize("gate", [gated_add_to_cart, gated_update_cart_item])
+@pytest.mark.parametrize("quantity", [0, -3])
+async def test_the_gates_refuse_a_quantity_under_one_and_leave_the_line(gate, quantity):
+    call = _cart_call(_RecountingCartBackend(lambda quantity: quantity), ShoppingAgentConfig())
+    await call(gated_add_to_cart, 2)
+    refused, (line,) = await call(gate, quantity)
+    assert refused.is_error and refused.result_text == "A cart line holds at least one unit."
+    assert line.quantity == 2
+
+
+async def test_a_line_the_backend_holds_at_one_is_reported_as_written_not_as_asked():
+    call = _cart_call(_RecountingCartBackend(lambda quantity: 1), ShoppingAgentConfig())
+    added, (line,) = await call(gated_add_to_cart, 3)
+    assert line.quantity == 1 and added.result_text == (
+        "Added p-1; the store set its cart line to 1. Cart now has 1 item(s), subtotal 9.00 USD."
+    )
+    updated, (line,) = await call(gated_update_cart_item, 4)
+    assert line.quantity == 1 and updated.result_text == (
+        "The store set the cart line to 1, not 4. Cart now has 1 item(s), subtotal 9.00 USD."
+    )
+    kept, _ = await call(gated_update_cart_item, 1)
+    assert kept.result_text == "Quantity set to 1. Cart now has 1 item(s), subtotal 9.00 USD."
+    # The store's own limit set the line, so the cap goes unmentioned.
+    for gate in (gated_add_to_cart, gated_update_cart_item):
+        past_the_cap, _ = await call(gate, 99)
+        assert "capped" not in past_the_cap.result_text
+
+
+async def test_a_backend_that_writes_what_it_is_given_keeps_the_plain_confirmations():
+    call = _cart_call(_AsyncCartBackend(), ShoppingAgentConfig(max_quantity_per_item=10))
+    added, _ = await call(gated_add_to_cart, 2)
+    assert added.result_text == "Added p-1 x2. Cart now has 2 item(s), subtotal 18.00 USD."
+    capped, (line,) = await call(gated_add_to_cart, 12)
+    assert line.quantity == 10 and capped.result_text == (
+        "Added p-1 x8 (capped at the per-item limit of 10). Cart now has 10 item(s), subtotal "
+        "90.00 USD."
+    )
 
 
 async def test_concurrent_adds_cannot_jointly_exceed_the_per_item_cap():

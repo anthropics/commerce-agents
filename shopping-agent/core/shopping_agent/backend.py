@@ -50,7 +50,8 @@ class StorefrontBackend(ABC):
     stock, limits) atomically, since the executor's lock covers one process's session
     only. No method places an order or moves money: ``checkout`` renders the cart for
     the host to complete. :class:`NotOffered` reaches the model as "not something this
-    store offers"; any other exception as the tool being temporarily unavailable, logged
+    store offers" and :class:`Unavailable` as "nothing was added", naming what cannot be
+    bought; any other exception reads as the tool being temporarily unavailable, logged
     by the executor.
     """
 

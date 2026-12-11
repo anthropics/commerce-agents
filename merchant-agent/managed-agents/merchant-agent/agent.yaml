@@ -4,7 +4,11 @@
 # environment. Everything else maps onto Agents API fields as written.
 
 name: ACME Merchant Agent
-model: claude-opus-5
+# The platform runs its own loop; effort is the thinking control it takes, and this is
+# the role config's thinking_effort. A bare model id would run at the model's default.
+model:
+  id: claude-opus-5-5
+  effort: low
 description: >-
   Merchant agent for the fictional ACME store's back office: performance insights,
   catalog and inventory operations, pricing and promotions, and campaign drafting, with
@@ -140,7 +144,7 @@ tools:
               metric:
                 type: string
                 maxLength: 60
-                description: "Measure name as a tool returned it."
+                description: "Measure name as a tool returned it, with its segment if any."
               note:
                 type: string
                 maxLength: 140
@@ -178,11 +182,11 @@ tools:
                 description: "Id of the listing, issue, or change concerned."
               headline:
                 type: string
-                maxLength: 120
+                maxLength: 200
                 description: "What is wrong, with the payload's figure."
               why_it_matters:
                 type: string
-                maxLength: 160
+                maxLength: 240
                 description: "Cost or deadline, and the next action."
             required: [kind, headline]
             additionalProperties: false
@@ -215,10 +219,7 @@ tools:
   - type: custom
     name: present_suggestions
     description: >-
-      Give the turn its 1-4 chips; it ends the reply. Call it in the same round as
-      the turn's last present_* call, without waiting for that call's result. Alone,
-      after the text, only on a turn with no other present_* call (a guardrail
-      explanation, a clarifying question, a listing read-back).
+      Give the turn its chips.
     input_schema:
       type: object
       properties:
@@ -226,7 +227,7 @@ tools:
           type: array
           items: { type: string }
           maxItems: 4
-          description: "1-4 chips, each a brief imperative that takes the work a step further; leave out anything this turn already showed."
+          description: "The chips, as the operator would word them."
           minItems: 1
       required: [suggestions]
       additionalProperties: false

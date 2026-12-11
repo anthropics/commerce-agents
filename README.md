@@ -5,6 +5,10 @@ customers, and a **merchant agent** its staff use to run the back office. Each i
 once (prompt, skills, tool contracts, gates) and runs on the Messages API, the Claude Agent
 SDK, and Managed Agents; four runnable verticals show both over the same libraries.
 
+[The anatomy of effective commerce agents](https://claude.com/blog/the-anatomy-of-effective-commerce-agents)
+explains the design decisions behind this repository. For customer stories, or to talk to
+sales, see [claude.com/solutions/commerce](https://claude.com/solutions/commerce).
+
 > [!NOTE]
 > Every company, brand, product, and person here is fictional; the only company is ACME.
 > Nothing places an order, charges a card, or changes a live listing: `checkout` renders
@@ -97,8 +101,8 @@ await agent.update_memory(messages, session)   # memory extraction; this path on
 
 The example hosts take the session id in an `X-Session-Id` header.
 
-**Agent SDK.** The same prompt, skills, and tools, with the SDK running the loop; the host
-prefetches grounding reads, and nothing runs after the turn:
+**Agent SDK.** The same prompt, skills, and tools, with the SDK running the loop; nothing
+runs after the turn:
 
 ```bash
 python shopping-agent/runtime-agent-sdk/main.py --once "a two-person tent under $250"
@@ -114,8 +118,8 @@ scripts/deploy_managed_agent.sh shopping-agent/managed-agents/shopping-agent   #
 ## Safety
 
 Fencing, provenance gates, caps, memory validation, and the merchant approval gate run
-inside the tool call and hold on all three paths; grounding, the analysis budgets, and memory
-extraction are runtime features. [`docs/safety.md`](docs/safety.md) lists each rule with its
+inside the tool call and hold on all three paths; the analysis budgets and memory extraction
+are runtime features. [`docs/safety.md`](docs/safety.md) lists each rule with its
 module and paths, and what a deployment adds first; the examples have no authentication and
 the MCP servers bind to loopback.
 

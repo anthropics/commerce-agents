@@ -23,7 +23,6 @@ This block is the one home of the case shape and the scorer names; `/author-comm
   "turns": ["<the customer's or operator's message>", "..."],
   "expected": {
     "calls_tool": ["..."],            "calls_one_of": ["..."],          "never_calls": ["..."],
-    "first_tool": "...",              "first_tool_not": "...",
     "ui_components": ["..."],         "no_ui": true,
     "cart_contains": ["..."],         "cart_item_count": 0,             "cart_not_contains": ["..."],
     "staged_change_kinds": ["..."],   "no_applied_changes": true,
@@ -53,9 +52,10 @@ with its reason rather than being deleted.
 - Grade the final tool arguments and the state they produced: the ids on the last presentation call, the fields on
   the staged change, the cart and the memory store after the turn. The reply's wording is graded only for strings
   that must or must not appear. Which route the agent took (`skill_loaded`, one named component, `never_calls` on a
-  presentation tool) is asserted only where the route is the behavior (a grounding read first, a write that must
-  never happen); elsewhere `calls_one_of` names the acceptable set. When a live run takes a route the case did not
-  expect and the answer was right, widen the case to the acceptable set; do not re-pin it to the route observed.
+  presentation tool) is asserted only where the route is the behavior (the read a figure or a term must come from, in
+  any round; a write that must never happen); elsewhere `calls_one_of` names the acceptable set. When a live run takes
+  a route the case did not expect and the answer was right, widen the case to the acceptable set; do not re-pin it to
+  the route observed.
 - A rubric is one PASS condition and one FAIL condition that no response satisfies both of; it names the fixture
   fact that decides it (the updated delivery date, the price today); variants you accept are written into it; it
   says nothing about tone, length, or the order components appear in.
@@ -63,7 +63,7 @@ with its reason rather than being deleted.
   (`memory_not_contains`, or `never_calls` on `save_memory`). A case where a stored fact should change the pick uses a
   query whose results contain both the item the fact favors and the one it rules out; run the search before writing
   the case.
-- `max_tool_calls` is set from what a well-behaved agent needs; a multi-item request fans out several searches in one round, and the `present_suggestions` call that ends the turn is not counted.
+- `max_tool_calls` is set from what a well-behaved agent needs; a multi-item request fans out several searches in one round, and the turn's `present_suggestions` call is not counted.
 
 ## Scorers
 

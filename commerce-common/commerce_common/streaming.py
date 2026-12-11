@@ -23,8 +23,10 @@ produces. Hosts render the event types below and ignore any they do not know.
                     sums the turn's model calls, the analysis delegate's included;
                     ``results_cleared`` counts earlier tool results the turn compacted, so a
                     host that appends its transcript rewrites it when this is nonzero.
-``error``           ``{"message"}``, safe to show; emitted by the host when ``stream_turn``
-                    raises (the example hosts map API errors to it).
+``error``           ``{"message"}``, safe to show; emitted by the turn loop before
+                    ``turn_complete`` when the model declined, the conversation outgrew
+                    its window, or nothing was shown (``reply_notice``), and by the host
+                    when ``stream_turn`` raises (the example hosts map API errors to it).
 ==================  ==========================================================
 """
 
@@ -121,7 +123,11 @@ class AgentEvent(BaseModel):
 
     @classmethod
     def turn_complete(
-        cls, stop_reason: str | None, usage: dict[str, int], elapsed_ms: int, results_cleared: int
+        cls,
+        stop_reason: str | None,
+        usage: dict[str, int],
+        elapsed_ms: int,
+        results_cleared: int = 0,
     ) -> AgentEvent:
         return cls(
             type="turn_complete",

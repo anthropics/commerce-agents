@@ -16,6 +16,7 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 from mcp.server.fastmcp import Context, FastMCP
 
@@ -24,7 +25,6 @@ from commerce_common.mcp_server import ConnectionExecutors, enforce_local_only_b
 from commerce_common.memory import JsonFileMemoryStore, MemoryStore, MemoryWriteFilter
 from commerce_common.skills import SkillRegistry
 from shopping_agent import (
-    SearchFilters,
     ShoppingAgentConfig,
     ShoppingSessionContext,
     ShoppingSessionState,
@@ -105,10 +105,12 @@ def build_server(
         server, contracts_by_name(build_tools(cfg, skill_names=[])), HOSTED_DESCRIPTION_OVERRIDES
     )
 
+    # Structured and numeric arguments are typed ``Any`` so a malformed value reaches the
+    # executor, which checks it against the registry's contract and answers by naming the
+    # field; the published schema is the registry's either way.
+
     @register("search_products")
-    async def search_products(
-        query: str, ctx: Context, filters: SearchFilters | None = None, limit: int = 8
-    ) -> str:
+    async def search_products(query: str, ctx: Context, filters: Any = None, limit: Any = 8) -> str:
         return await executors.call(
             ctx, "search_products", {"query": query, "filters": filters, "limit": limit}
         )
@@ -122,13 +124,13 @@ def build_server(
         return await executors.call(ctx, "get_cart", {})
 
     @register("add_to_cart")
-    async def add_to_cart(product_id: str, ctx: Context, quantity: int = 1) -> str:
+    async def add_to_cart(product_id: str, ctx: Context, quantity: Any = 1) -> str:
         return await executors.call(
             ctx, "add_to_cart", {"product_id": product_id, "quantity": quantity}
         )
 
     @register("update_cart_item")
-    async def update_cart_item(product_id: str, quantity: int, ctx: Context) -> str:
+    async def update_cart_item(product_id: str, quantity: Any, ctx: Context) -> str:
         return await executors.call(
             ctx, "update_cart_item", {"product_id": product_id, "quantity": quantity}
         )
@@ -152,7 +154,7 @@ def build_server(
         return await executors.call(ctx, "recall_memories", {"topic": topic})
 
     @register("get_orders")
-    async def get_orders(ctx: Context, limit: int = 5) -> str:
+    async def get_orders(ctx: Context, limit: Any = 5) -> str:
         return await executors.call(ctx, "get_orders", {"limit": limit})
 
     @register("get_order_status")
@@ -164,7 +166,7 @@ def build_server(
         return await executors.call(ctx, "search_policies", {"query": query})
 
     @register("get_fulfillment_options")
-    async def get_fulfillment_options(product_ids: list[str], ctx: Context) -> str:
+    async def get_fulfillment_options(product_ids: Any, ctx: Context) -> str:
         return await executors.call(ctx, "get_fulfillment_options", {"product_ids": product_ids})
 
     return server

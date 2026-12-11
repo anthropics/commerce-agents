@@ -31,6 +31,7 @@ from commerce_common.memory import (
     InMemoryMemoryStore,
     MemoryWriteFilter,
 )
+from commerce_common.skills import load_skills
 from commerce_common.testing import (
     FakeClient,
     SpyStore,
@@ -232,6 +233,7 @@ def test_sdk_options_mount_only_the_in_process_server_over_the_static_prompt(spe
     options, toolset = spec.sdk.make_options()
     assert isinstance(options, ClaudeAgentOptions)
     assert options.model == toolset.config.model
+    assert options.effort == toolset.config.thinking_effort == "low"
     assert options.permission_mode == "dontAsk" and options.max_turns == 16
     assert set(options.mcp_servers) == {spec.sdk.SERVER_NAME}
     assert options.mcp_servers[spec.sdk.SERVER_NAME]["type"] == "sdk"
@@ -254,6 +256,14 @@ def test_sdk_materializes_the_skill_directories_as_the_project_skills(spec):
     for name in source_names:
         materialized = (project_skills / name / "SKILL.md").read_text(encoding="utf-8")
         assert materialized == (spec.sdk.SKILLS_DIR / name / "SKILL.md").read_text(encoding="utf-8")
+
+
+def test_every_shipped_skill_directory_loads_with_its_name_description_and_body(spec):
+    skill_dirs = [p for p in spec.sdk.SKILLS_DIR.iterdir() if (p / "SKILL.md").is_file()]
+    skills = load_skills(spec.sdk.SKILLS_DIR)
+    assert skill_dirs and len(skills) == len(skill_dirs)
+    assert all(skill.name and skill.description and skill.body for skill in skills)
+    assert len({skill.name for skill in skills}) == len(skills)
 
 
 def _manifest_mcp_tools(manifest: Path) -> set[str]:
@@ -382,6 +392,27 @@ async def test_save_memory_runs_the_write_filter_and_stores_the_rest(build):
     assert (fact.key, fact.value) == (KEY, VALUE) and STATUS not in fact.model_dump_json()
 
 
+@pytest.mark.parametrize("path", ["runtime", "sdk"])  # the MCP servers carry no presentation tools
+async def test_a_presentation_payload_in_the_wrong_shape_names_its_field_on_each_path(
+    builders, path
+):
+    text, is_error = await builders[path]().call("present_suggestions", {"suggestions": "a, b"})
+    assert is_error and text == (
+        "present_suggestions arguments were invalid — suggestions: Input should be a valid "
+        "list. Adjust and call it again."
+    )
+
+
+async def test_a_save_memory_category_outside_the_enum_is_a_bad_argument_on_every_path(build):
+    store = SpyStore()
+    handle = build(store)
+    text, is_error = await handle.call(
+        "save_memory", {"key": KEY, "value": VALUE, "category": "rule"}
+    )
+    assert is_error and "save_memory arguments were invalid — category: " in text
+    assert store.keys(handle.subject) == []
+
+
 async def test_deployment_patterns_or_a_host_filter_extend_the_write_filter(build):
     store = SpyStore()
     patterned = build(store, memory_blocked_patterns=(r"(?i)\bmornings\b",))
@@ -441,10 +472,11 @@ def subject(spec, session) -> str:
 
 
 async def _context_of(agent: Any, session: Any, state: Any) -> str:
-    """The per-request context: the second system block of the request."""
+    """The per-request context: the system-role message the turn appended to the request."""
     async for _ in agent.stream_turn(list(TURN), session, state):
         pass
-    return json.dumps(agent.client.calls[0]["system"][1])
+    (context,) = [m for m in agent.client.calls[0]["messages"] if m["role"] == "system"]
+    return json.dumps(context)
 
 
 async def test_saved_facts_join_the_request_context_only_while_live(
@@ -466,10 +498,16 @@ async def test_extraction_runs_the_configured_filter_and_skips_when_disabled(
         {"key": "wool", "value": "allergic to wool", "category": "constraint"},
         {"key": KEY, "value": VALUE, "category": "preference"},
     ]
+    client = extraction_client(proposals)
     patterned = make_agent(
-        SpyStore(), extraction_client(proposals), memory_blocked_patterns=(r"(?i)allerg",)
+        SpyStore(),
+        client,
+        memory_blocked_patterns=(r"(?i)allerg",),
+        clear_tool_results_above_tokens=50_000,
     )
     assert [f.key for f in await patterned.update_memory(list(TURN), session)] == ["job", KEY]
+    # Extraction is one short call of its own; the turn loop's context editing never rides it.
+    assert "context_management" not in client.calls[0] and "betas" not in client.calls[0]
 
     detector = MemoryWriteFilter.build(checks=[lambda key, value: "employer" in value])
     store = SpyStore()

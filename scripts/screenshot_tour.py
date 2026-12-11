@@ -67,7 +67,7 @@ VERTICALS: dict[str, dict] = {
         "turns": [
             (
                 "itinerary",
-                "Plan me a long weekend in Lisbon in mid-October — lay it out day by day.",
+                "Plan me a long weekend in Lisbon next month — lay it out day by day.",
             ),
             (
                 "refundable-comparison",
@@ -191,14 +191,14 @@ MERCHANT_TOURS: dict[str, dict] = {
         "views": [("properties", "Properties"), ("bookings", "Bookings")],
         "turns": [
             (
-                "october-pacing",
-                "Home says two stays are pacing soft. Which two, how does their October look on "
+                "soft-pacing",
+                "Home says two stays are pacing soft. Which two, how does the soft stretch look on "
                 "the calendar, and where should rates move?",
             ),
             (
                 "rate-preview",
                 "Ease the midweek rates by about ten percent on the two softest properties, but "
-                "only for their soft October weeks. The rest of the calendar stays where it is. "
+                "only for their soft weeks. The rest of the calendar stays where it is. "
                 "Show me the impact before anything goes live.",
             ),
         ],

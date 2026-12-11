@@ -32,9 +32,9 @@ The scaffold and the review write what they learned to your project's `CLAUDE.md
 | [`commerce-architecture`](skills/commerce-architecture/) | One model per conversation, the backend interface, and which layer (tool description, prompt, skill) a rule belongs in |
 | [`commerce-prompt-caching`](skills/commerce-prompt-caching/) | Keeping the static prompt and tool list byte-stable, and checking that requests hit the cache |
 | [`commerce-ui-tools`](skills/commerce-ui-tools/) | Presentation tools, server-side enrichment, the event stream, and adding a component |
-| [`commerce-trust-safety`](skills/commerce-trust-safety/) | Fencing, provenance and caps, identity, gate state, grounding, memory writes, adversarial cases |
+| [`commerce-trust-safety`](skills/commerce-trust-safety/) | Fencing, provenance and caps, identity, gate state, memory writes, adversarial cases |
 | [`commerce-evals`](skills/commerce-evals/) | The case shape, the scorers, hostile fixtures, and the run pattern |
-| [`commerce-merchant-operations`](skills/commerce-merchant-operations/) | Staged changes, guardrails, host approval, metrics grounding, and marketplace scoping |
+| [`commerce-merchant-operations`](skills/commerce-merchant-operations/) | Staged changes, guardrails, host approval, metrics from tool results, and marketplace scoping |
 
 ## Path
 

@@ -9,7 +9,8 @@ from __future__ import annotations
 from fastapi import APIRouter
 
 from commerce_common.memory import MemoryStore
-from demo_common import REPO_ROOT, MerchantIdentity, build_merchant_router
+from demo_common import REPO_ROOT, MerchantIdentity, SessionStore, build_merchant_router
+from merchant_agent import MerchantSessionState
 from merchant_agent_runtime import MerchantAgent
 
 from .agent_config import build_merchant_config
@@ -19,7 +20,11 @@ from .mock_retail import MockRetail
 IDENTITY = MerchantIdentity(merchant_id="acme-retail", operator="Avery")
 
 
-def create_merchant_router(storefront: MockRetail, memory_store: MemoryStore) -> APIRouter:
+def create_merchant_router(
+    storefront: MockRetail,
+    memory_store: MemoryStore,
+    sessions: SessionStore[MerchantSessionState] | None = None,
+) -> APIRouter:
     config = build_merchant_config(storefront.store_name)
     merchant = MockRetailMerchant(storefront, config, merchant_id=IDENTITY.merchant_id)
     agent = MerchantAgent(
@@ -33,6 +38,7 @@ def create_merchant_router(storefront: MockRetail, memory_store: MemoryStore) ->
         backend=merchant,
         agent=agent,
         identity=IDENTITY,
+        sessions=sessions,
         example_dir="retail",
         overview_extras=lambda: {
             "trends": merchant.kpi_trends(),

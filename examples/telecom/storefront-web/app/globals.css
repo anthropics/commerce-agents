@@ -229,7 +229,7 @@ body {
   .am-reveal,
   .am-reveal-item,
   .chip {
-    animation-duration: 0.01ms;
+    animation-duration: 0.01ms !important;
     animation-delay: 0ms !important;
   }
   .am-gauge > span {

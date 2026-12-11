@@ -91,7 +91,7 @@ async def test_the_executor_refuses_a_switched_off_tool_on_any_path():
     assert refused.is_error and refused.result_text == (
         "add_to_cart is not something this store offers; say so plainly and do not suggest it."
     )
-    # dispatch is the prefetch path (grounding); it refuses the same way.
+    # dispatch, the path without the failure ladder, refuses the same way.
     assert (
         "not something this store offers" in (await executor.dispatch("get_cart", {})).result_text
     )
@@ -159,7 +159,12 @@ def test_merchant_prompt_drops_the_write_contract_only_when_every_write_is_off()
 
 def test_shopping_grounding_rules_skip_a_switched_off_system():
     def forced(text: str, **switches: bool) -> str | None:
-        return first_forced_tool(SHOPPING_RULES, shopping(**switches), text, ShoppingSessionState())
+        return first_forced_tool(
+            SHOPPING_RULES,
+            shopping(model="claude-sonnet-5", **switches),
+            text,
+            ShoppingSessionState(),
+        )
 
     assert forced("What is your return policy?") == "search_policies"
     assert forced("What is your return policy?", enable_policies=False) is None
@@ -169,9 +174,10 @@ def test_shopping_grounding_rules_skip_a_switched_off_system():
 
 def test_merchant_followthrough_and_queue_rules_need_a_write_tool():
     ask = "Drop the tent price by 5% and apply it"
-    assert change_requested(merchant(), ask)
-    assert first_forced_tool(MERCHANT_RULES, merchant(), ask, MerchantSessionState()) is not None
-    bare = merchant(**{switch: False for switch in MERCHANT_SWITCHES})
+    config = merchant(model="claude-opus-5")
+    assert change_requested(config, ask)
+    assert first_forced_tool(MERCHANT_RULES, config, ask, MerchantSessionState()) is not None
+    bare = merchant(model="claude-opus-5", **{switch: False for switch in MERCHANT_SWITCHES})
     assert not change_requested(bare, ask)
     assert first_forced_tool(MERCHANT_RULES, bare, ask, MerchantSessionState()) is None
 

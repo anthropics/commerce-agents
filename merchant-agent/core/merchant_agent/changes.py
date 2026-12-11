@@ -7,12 +7,13 @@ build on. Guardrails run when a change is staged and again before it is applied.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 
 from commerce_common.fencing import truncate_display
 
 from .config import MerchantAgentConfig
-from .types import ActorKind, ChangeItem, ChangeKind, ChangeStatus, StagedChange
+from .types import ActorKind, ChangeItem, ChangeKind, ChangeStatus, PricingContext, StagedChange
 
 
 class GuardrailViolation(ValueError):
@@ -108,6 +109,82 @@ def check_guardrails(
     return violations
 
 
+def floor_breach_text(target: str, price: float, context: PricingContext) -> str | None:
+    """The clause naming ``target``, its price, and the floor that price is under, or
+    None when ``context`` reports no floor or the price clears it."""
+    if context.min_price is None or price >= context.min_price:
+        return None
+    basis = context.min_price_basis or "store rule"
+    return f"{target}: {price:.2f} is below the floor of {context.min_price:.2f} ({basis})"
+
+
+def floor_notes(
+    kind: ChangeKind,
+    items: list[ChangeItem],
+    pricing: Mapping[str, PricingContext],
+    config: MerchantAgentConfig,
+) -> list[str]:
+    """A note for the change's ``guardrail_notes`` for each price move below the floor
+    its target's pricing context reports. A promotion under the floor still stages; the
+    note puts the figure on the preview card. An item whose context is absent from
+    ``pricing`` or reports no floor gets no note."""
+    price_bearing = {name.casefold() for name in config.price_bearing_fields}
+    notes: list[str] = []
+    for item in items:
+        if item.field.casefold() not in price_bearing and kind is not ChangeKind.PROMOTION:
+            continue
+        context = pricing.get(item.target)
+        after = _as_price(item.after)
+        if context is None or after is None:
+            continue
+        if note := floor_breach_text(item.target, after, context):
+            notes.append(note)
+    return notes
+
+
+def _stale_values(
+    kind: ChangeKind,
+    items: list[ChangeItem],
+    live_value: Callable[[ChangeItem], object | None],
+    config: MerchantAgentConfig,
+) -> list[str]:
+    """A message for each item whose live value, as ``live_value`` reports it, is no
+    longer the ``before`` the item was staged against. The message quotes the two
+    figures only when both are numbers; a text value is catalog content and stays out
+    of it. Items for which ``live_value`` returns None go unchecked; a backend returns
+    None for a line it applies as a delta or keeps no live value for."""
+    price_bearing = {name.casefold() for name in config.price_bearing_fields}
+    stale: list[str] = []
+    for item in items:
+        before, live = item.before, live_value(item)
+        if live is None:
+            continue
+        priced = item.field.casefold() in price_bearing or kind is ChangeKind.PROMOTION
+        numeric = all(
+            isinstance(v, int | float) and not isinstance(v, bool) for v in (before, live)
+        )
+        if numeric:
+            before, live = float(before), float(live)
+            if priced:  # money compares to the cent
+                before, live = round(before, 2), round(live, 2)
+        if before == live:
+            continue
+        label = "price" if priced else item.field
+        if numeric:
+            whole = before.is_integer() and live.is_integer()
+            figure = "{:.2f}" if priced or not whole else "{:.0f}"
+            stale.append(
+                f"{item.target}: staged against {figure.format(before)} but the live {label} "
+                f"is {figure.format(live)} — re-stage from the current {label}"
+            )
+        else:
+            stale.append(
+                f"{item.target}: the live {label} has changed since this was staged — "
+                f"re-stage from the current {label}"
+            )
+    return stale
+
+
 def _as_price(value: object) -> float | None:
     try:
         price = float(value)  # type: ignore[arg-type]
@@ -125,9 +202,10 @@ def _as_quantity(value: object) -> int:
 
 class ChangeLedger:
     """In-memory staged-change lifecycle a MerchantBackend can build on. ``stage`` checks
-    the guardrails and records the actor; ``apply`` and ``discard`` accept only changes
-    that are currently staged; applied and discarded changes stay in the ledger as the
-    audit trail."""
+    the guardrails, records the actor, and, given the items' pricing contexts in
+    ``pricing``, notes each price staged under its floor; ``apply`` and ``discard`` accept
+    only changes that are currently staged; applied and discarded changes stay in the
+    ledger as the audit trail."""
 
     def __init__(self, config: MerchantAgentConfig):
         self._config = config
@@ -147,10 +225,14 @@ class ChangeLedger:
         margin_before_pct: float | None = None,
         margin_after_pct: float | None = None,
         guardrail_notes: list[str] | None = None,
+        pricing: Mapping[str, PricingContext] | None = None,
     ) -> StagedChange:
         violations = check_guardrails(kind, items, self._config)
         if violations:
             raise GuardrailViolation(violations)
+        notes = list(guardrail_notes or [])
+        if pricing:
+            notes += floor_notes(kind, items, pricing, self._config)
         self._sequence += 1
         change = StagedChange(
             change_id=f"chg-{self._sequence:04d}",
@@ -163,7 +245,7 @@ class ChangeLedger:
             created_at=datetime.now(UTC),
             created_by=actor,
             created_by_kind=actor_kind,
-            guardrail_notes=guardrail_notes or [],
+            guardrail_notes=notes,
             currency=currency,
             margin_impact=margin_impact,
             margin_before_pct=margin_before_pct,
@@ -185,12 +267,24 @@ class ChangeLedger:
         """Applied and discarded changes, for a portal's audit view."""
         return [c for c in self._changes.values() if c.status is not ChangeStatus.STAGED]
 
-    def apply(self, change_id: str, actor: str) -> StagedChange:
+    def apply(
+        self,
+        change_id: str,
+        actor: str,
+        *,
+        live_value: Callable[[ChangeItem], object | None] | None = None,
+    ) -> StagedChange:
+        """A backend passes ``live_value``, its lookup of an item's current value, so an
+        approval never applies over a value the operator did not see."""
         change = self._require_staged(change_id, "apply")
         # Config may have tightened since the change was staged.
         violations = check_guardrails(change.kind, change.items, self._config)
         if violations:
             raise GuardrailViolation(violations)
+        if live_value is not None:
+            stale = _stale_values(change.kind, change.items, live_value, self._config)
+            if stale:
+                raise GuardrailViolation(stale)
         updated = change.model_copy(
             update={
                 "status": ChangeStatus.APPLIED,

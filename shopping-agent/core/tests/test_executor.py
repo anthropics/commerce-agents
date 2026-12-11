@@ -4,7 +4,6 @@
 import pytest
 
 from commerce_common.memory import InMemoryMemoryStore
-from commerce_common.presentation import invalid_payload_prefix
 from commerce_common.testing import SpyStore
 from shopping_agent import CartItem, NotOffered
 from shopping_agent.executor import ShoppingToolExecutor, build_memory
@@ -121,6 +120,7 @@ async def test_update_and_remove_require_provenance_or_cart_membership(executor,
     await executor.execute("add_to_cart", {"product_id": "p-100", "quantity": 1})
     update = await executor.execute("update_cart_item", {"product_id": "p-100", "quantity": 3})
     assert not update.is_error and update.blocked is None
+    assert update.result_text.startswith("Quantity set to 3. Cart now has ")
     assert backend.cart_items["p-100"].quantity == 3
 
 
@@ -151,7 +151,7 @@ async def test_update_cart_item_reports_the_applied_cap(executor, backend):
     await executor.execute("add_to_cart", {"product_id": "p-100", "quantity": 1})
     result = await executor.execute("update_cart_item", {"product_id": "p-100", "quantity": 50})
     assert not result.is_error
-    assert "capped at the per-item limit of 10" in result.result_text
+    assert result.result_text.startswith("Quantity set to 10 (capped at the per-item limit of 10)")
     assert backend.cart_items["p-100"].quantity == 10  # config.max_quantity_per_item
 
 
@@ -323,6 +323,48 @@ async def test_reorder_from_order_history_passes_provenance(executor):
     assert "Added" in result.result_text
 
 
+async def test_order_history_read_after_the_catalog_keeps_the_catalog_record(executor, state):
+    await executor.execute("get_product_details", {"product_id": "p-200"})
+    await executor.execute("get_orders", {})
+    await executor.execute("get_order_status", {"order_id": "o-1"})
+    # The order line carries no brand or rating; the card still renders the catalog's.
+    kept = state.seen_products["p-200"]
+    assert (kept.brand, kept.rating, kept.price) == ("ACME Signature", 4.4, 64.5)
+    shown = await executor.execute("present_products", {"picks": [{"product_id": "p-200"}]})
+    card = next(e.data for e in shown.events if e.type == "ui")["payload"]["items"][0]["product"]
+    assert card["brand"] == "ACME Signature"
+
+
+async def test_an_update_for_a_known_product_with_no_cart_line_says_so(executor, backend):
+    await executor.execute("search_products", {"query": "tent"})
+    result = await executor.execute("update_cart_item", {"product_id": "p-100", "quantity": 2})
+    assert result.is_error and result.events == []
+    assert result.result_text == "p-100 is not in the cart; there is no line to update."
+    assert backend.cart_items == {}
+
+
+async def test_fulfillment_product_ids_take_a_list_or_its_json_text_never_a_bare_id(
+    executor, backend, monkeypatch
+):
+    asked: list[list[str]] = []
+
+    async def record(session, product_ids):
+        asked.append(product_ids)
+        return []
+
+    monkeypatch.setattr(backend, "get_fulfillment_options", record)
+    for product_ids in (["p-100", "p-200"], '["p-100", "p-200"]'):
+        result = await executor.execute("get_fulfillment_options", {"product_ids": product_ids})
+        assert not result.is_error
+    assert asked == [["p-100", "p-200"], ["p-100", "p-200"]]
+    bare = await executor.execute("get_fulfillment_options", {"product_ids": "p-100"})
+    assert bare.is_error and bare.result_text == (
+        "get_fulfillment_options arguments were invalid — product_ids: Input should be a "
+        "valid list. Adjust and call it again."
+    )
+    assert len(asked) == 2
+
+
 async def test_unknown_tool_and_backend_failure_are_soft_errors(executor, backend, monkeypatch):
     unknown = await executor.execute("teleport_products", {})
     assert unknown.is_error
@@ -350,6 +392,75 @@ async def test_not_offered_is_relayed_as_such_not_as_an_outage(executor, backend
     assert "unavailable" not in result.result_text
 
 
+@pytest.mark.parametrize("tool", ["add_to_cart", "update_cart_item"])
+@pytest.mark.parametrize("quantity", ["few", 4.5, [3], False])
+async def test_a_malformed_quantity_is_a_bad_argument_and_the_cart_is_unchanged(
+    executor, backend, tool, quantity
+):
+    await executor.execute("search_products", {"query": "tent"})
+    await executor.execute("add_to_cart", {"product_id": "p-100", "quantity": 1})
+    result = await executor.execute(tool, {"product_id": "p-100", "quantity": quantity})
+    assert result.is_error
+    assert result.result_text.startswith(f"{tool} arguments were invalid — quantity: ")
+    assert "unavailable" not in result.result_text
+    assert backend.cart_items["p-100"].quantity == 1
+
+
+@pytest.mark.parametrize(
+    ("tool", "quantity", "issue"),
+    [
+        ("add_to_cart", 0, "must be at least 1"),
+        ("add_to_cart", -3, "must be at least 1"),
+        ("update_cart_item", -3, "must be 0 or more; 0 removes the line"),
+    ],
+)
+async def test_a_quantity_below_the_floor_is_refused_and_the_line_is_untouched(
+    executor, backend, tool, quantity, issue
+):
+    await executor.execute("search_products", {"query": "tent"})
+    await executor.execute("add_to_cart", {"product_id": "p-100", "quantity": 1})
+    result = await executor.execute(tool, {"product_id": "p-100", "quantity": quantity})
+    assert result.is_error
+    assert result.result_text == (
+        f"{tool} arguments were invalid — quantity: {issue}. Adjust and call it again."
+    )
+    assert backend.cart_items["p-100"].quantity == 1
+
+
+async def test_an_update_to_zero_removes_the_line(executor, backend):
+    await executor.execute("search_products", {"query": "tent"})
+    await executor.execute("add_to_cart", {"product_id": "p-100", "quantity": 2})
+    result = await executor.execute("update_cart_item", {"product_id": "p-100", "quantity": 0})
+    assert not result.is_error
+    assert result.result_text.startswith("Removed.")
+    assert "p-100" not in backend.cart_items
+
+
+async def test_an_integer_quantity_spelled_as_text_is_accepted_and_a_missing_one_adds_one(
+    executor, backend
+):
+    await executor.execute("search_products", {"query": "tent"})
+    added = await executor.execute("add_to_cart", {"product_id": "p-100"})
+    assert "Added p-100 x1" in added.result_text
+    updated = await executor.execute("update_cart_item", {"product_id": "p-100", "quantity": "3"})
+    assert not updated.is_error and backend.cart_items["p-100"].quantity == 3
+    # An update names its quantity; there is no default to fall back on.
+    missing = await executor.execute("update_cart_item", {"product_id": "p-100"})
+    assert missing.is_error and missing.result_text.startswith(
+        "update_cart_item arguments were invalid — quantity: "
+    )
+
+
+async def test_a_result_count_that_is_not_an_integer_is_a_bad_argument(executor):
+    for tool, arguments in (
+        ("search_products", {"query": "tent", "limit": "a few"}),
+        ("get_orders", {"limit": "all"}),
+    ):
+        result = await executor.execute(tool, arguments)
+        assert result.is_error
+        assert result.result_text.startswith(f"{tool} arguments were invalid — limit: ")
+
+
 async def test_only_the_models_own_arguments_are_reported_as_invalid(
     executor, backend, monkeypatch
 ):
@@ -357,7 +468,15 @@ async def test_only_the_models_own_arguments_are_reported_as_invalid(
         "search_products", {"query": "tent", "filters": {"sort": "cheapest"}}
     )
     assert bad_filters.is_error
-    assert bad_filters.result_text.startswith("search_products arguments were invalid — sort:")
+    assert bad_filters.result_text.startswith(
+        "search_products arguments were invalid — filters.sort:"
+    )
+    not_an_object = await executor.execute(
+        "search_products", {"query": "tent", "filters": "category=outdoor"}
+    )
+    assert not_an_object.result_text.startswith(
+        "search_products arguments were invalid — filters: Input should be a valid dictionary"
+    )
 
     async def builds_a_broken_record(*args, **kwargs):
         CartItem.model_validate({"product_id": "p-1"})
@@ -534,7 +653,8 @@ async def test_presentation_extension_validates_enriches_and_emits_ui(
     )
 
     bad = await executor.execute("present_itinerary", {"title": "x" * 200})
-    assert bad.is_error and bad.result_text.startswith(invalid_payload_prefix("present_itinerary"))
+    assert bad.is_error
+    assert bad.result_text.startswith("present_itinerary arguments were invalid — title: ")
 
     await executor.execute("search_products", {"query": "tent"})
     ok = await executor.execute(

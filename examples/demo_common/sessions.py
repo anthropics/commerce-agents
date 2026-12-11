@@ -9,15 +9,17 @@ request carries that id in ``SESSION_HEADER`` and the routes read the principal 
 record, so no request shape names a user. A deployment authenticates the caller before
 ``start`` and passes the principal it verified; ``session_dependency`` and the routes stay.
 
-A session is stored as two things, so a deployment's shared store lets any process find it; this in-memory store is per-process and a long session
-stays cheap to write: a small state document (principal, provenance state, queued app
-events), rewritten under a new version only when it changed, and the transcript, which a
-request appends its new messages to. The dependency writes the record back when the
-request ends; a streamed turn writes back when its stream ends (``stream_turn`` in
-``host.py``); code holding a record outside a request calls ``save`` itself. A write whose
-version is behind the store's is refused, so two requests racing on one session cannot
-overwrite each other. ``SessionStore`` keeps both parts in memory; a deployment subclasses
-it and puts the storage methods at the bottom over its own store.
+A session is stored as two things, so a deployment's shared store lets any process find
+it and a long session stays cheap to write: a small state document (principal, provenance
+state, queued app events), rewritten under a new version only when it changed, and the
+transcript, which a request appends its new messages to. The dependency writes the record
+back when the request ends; a streamed turn writes back when its stream ends
+(``stream_turn`` in ``host.py``); code holding a record outside a request calls ``save``
+itself. A write whose version is behind the store's is refused, so two requests racing on
+one session cannot overwrite each other. ``SessionStore`` keeps both parts in this
+process's memory; a deployment subclasses it, puts the storage methods at the bottom over
+its own store, and hands it to ``build_storefront_host`` or ``build_merchant_router`` as
+``sessions=``.
 """
 
 from __future__ import annotations

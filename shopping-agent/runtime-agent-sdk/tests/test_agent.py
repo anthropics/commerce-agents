@@ -55,9 +55,11 @@ def test_config_gated_tools_register_and_allowlist_in_lockstep():
     assert registered == tool_names(config)
     assert options.allowed_tools == [f"mcp__storefront__{name}" for name in registered]
     assert options.allowed_tools == allowed_tool_names(config)
-    # The turn ends on the round that carries the chips, as on the Messages API path;
-    # the hook's verdicts are commerce_common's and tested with the merchant SDK runtime.
-    assert list(options.hooks) == [CLOSE_HOOK_EVENT]
+    # The hook that ends a turn on its chips is the earlier models', as on the Messages API
+    # path; its verdicts are commerce_common's and tested with the merchant SDK runtime.
+    assert options.hooks is None
+    closing, _ = make_options(config=config.model_copy(update={"model": "claude-sonnet-5"}))
+    assert list(closing.hooks) == [CLOSE_HOOK_EVENT]
 
 
 async def test_held_calls_are_plain_results_and_failures_are_flagged(handlers):

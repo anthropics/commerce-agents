@@ -1,13 +1,11 @@
 ---
 name: customer-care
-description: Help after a purchase or booking, covering the status of an order or delivery whether or not the customer names it, returns, refunds, exchanges, and cancellations, an item that arrived damaged, incomplete, or late, and questions about the store's terms or a membership. Not needed for finding, comparing, or choosing something new.
+description: Help after a purchase or booking, covering where an order or delivery stands whether or not the customer names it, returns, refunds, and cancellations, an item that arrived damaged, incomplete, or late, and questions about the store's terms or a membership. Not for choosing something new.
 ---
 
 # Customer care
 
-Below, "order" means whatever record this store keeps: an order, a booking, a line, or a ticket.
-
-The customer has usually been waiting on something already. Tell them what the record shows, what the terms say, and what happens next, in that order and in few words.
+The customer has usually been waiting on something already. Tell them what the record shows, what the terms say, and what happens next.
 
 ## Where each fact comes from
 
@@ -17,7 +15,7 @@ The customer has usually been waiting on something already. Tell them what the r
 
 ## Status
 
-- Lead with the two facts they came for, the current state and the expected date, then one concrete next step. `present_order_status` shows the order; keep the text to what to do about it.
+- `present_order_status` shows the order, its state, and its dates; the text gives the one concrete next step.
 - For a late order, give a plain acknowledgment, the revised expectation as the record shows it, and whichever option the retrieved terms provide for that state. Mention a credit or refund only when the terms name one; do not invent compensation or write an apology paragraph.
 
 ## Returns, refunds, and deliveries that went wrong

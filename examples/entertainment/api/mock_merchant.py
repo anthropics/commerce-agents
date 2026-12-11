@@ -15,19 +15,28 @@ from pathlib import Path
 from typing import Any
 
 from demo_common.merchant_fixtures import (
+    BucketValue,
     alert_counts,
-    apply_campaign_item,
+    apply_campaign,
+    bucket_ratio,
+    bucket_total,
+    daily_series,
     filter_listings,
     is_browse,
+    listing_field,
+    live_item_value,
     load_campaigns,
     load_issues,
     margin_pct,
-    metric_window,
     named_ids,
     rebase_daily,
+    refuse_outside_range,
+    refuse_reversed_campaign,
+    round_money,
     snapshot_of,
     stage_campaign,
     staged_promotion_windows,
+    window_for_period,
 )
 from demo_common.storefront_fixtures import find_by_id, load_json
 from merchant_agent import (
@@ -72,6 +81,25 @@ _FEE_ATTRS = ("service_fee_usd", "facility_fee_usd", "processing_fee_usd")
 _HOUSE_COST_SHARE = 0.68
 # Hold buckets a release may draw from, in order; comps and kills are not sellable.
 _RELEASABLE_BUCKETS = ("promoter_hold", "production_hold")
+# Every metric name the daily rows answer, with how its value is read from a bucket.
+_DAILY_METRIC_VALUES: dict[str, BucketValue] = {
+    "sales": bucket_total("sales"),
+    "gross": bucket_total("sales"),
+    "orders": bucket_total("orders"),
+    "tickets": bucket_total("tickets"),
+    "tickets_sold": bucket_total("tickets"),
+    "traffic": bucket_total("traffic"),
+    "conversion": bucket_ratio("orders", "traffic", pct=True),
+    "conversion_rate": bucket_ratio("orders", "traffic", pct=True),
+    "average_order_value": bucket_ratio("sales", "orders"),
+    "aov": bucket_ratio("sales", "orders"),
+    "average_ticket_price": bucket_ratio("sales", "tickets"),
+}
+# Metrics answered from an event's weekly pacing book when the segment names an event.
+_EVENT_METRICS = frozenset(
+    {"sold", "sold_cum", "tickets", "tickets_sold", "sell_through", "sell_through_pct"}
+)
+_PER_EVENT_NOTE = "the store tracks this metric per event; name an event as the segment"
 _MONEY_METRICS = {"sales", "gross", "average_order_value", "aov", "average_ticket_price"}
 
 
@@ -405,14 +433,7 @@ class MockTicketingMerchant(MerchantBackend):
 
         # A segment naming an event reads the pacing book's weekly history instead.
         event_id = self._event_for_segment(segment_cleaned)
-        if event_id is not None and cleaned in {
-            "sold",
-            "sold_cum",
-            "tickets",
-            "tickets_sold",
-            "sell_through",
-            "sell_through_pct",
-        }:
+        if event_id is not None and cleaned in _EVENT_METRICS:
             tier_ids = [tier["product_id"] for tier in self._events[event_id]["tiers"]]
             histories = [self._tier_history[pid] for pid in tier_ids if pid in self._tier_history]
             weeks = [entry["week_start"] for entry in max(histories, key=len)]
@@ -450,39 +471,16 @@ class MockTicketingMerchant(MerchantBackend):
                 points=points,
             )
 
-        current, _, label = metric_window(self._daily, period or "last_30_days")
-        amphitheater = segment_cleaned is not None and segment_cleaned.lower() == "amphitheater"
-
-        def value_for(rows: list[dict[str, Any]]) -> float:
-            sales = sum(r["amphitheater_sales"] if amphitheater else r["sales"] for r in rows)
-            orders = sum(r["orders"] for r in rows)
-            tickets = sum(r["tickets"] for r in rows)
-            traffic = sum(r["traffic"] for r in rows)
-            if cleaned in {"sales", "gross"}:
-                return round(sales, 2)
-            if cleaned == "orders":
-                return float(orders)
-            if cleaned in {"tickets", "tickets_sold"}:
-                return float(tickets)
-            if cleaned == "traffic":
-                return float(traffic)
-            if cleaned in {"conversion", "conversion_rate"}:
-                return round(orders / traffic * 100, 2) if traffic else 0.0
-            if cleaned in {"average_order_value", "aov"}:
-                return round(sales / orders, 2) if orders else 0.0
-            if cleaned == "average_ticket_price":
-                return round(sales / tickets, 2) if tickets else 0.0
-            return round(sales, 2)
-
-        if granularity == "week":
-            points = [
-                MetricPoint(
-                    date=current[start]["date"], value=value_for(current[start : start + 7])
-                )
-                for start in range(0, len(current), 7)
-            ]
-        else:
-            points = [MetricPoint(date=row["date"], value=value_for([row])) for row in current]
+        current, _, label, window_note = window_for_period(self._daily, period, "last_30_days")
+        value_for = _DAILY_METRIC_VALUES.get(cleaned)
+        by_segment = None
+        if (segment_cleaned or "").lower() == "amphitheater" and cleaned in {"sales", "gross"}:
+            by_segment = bucket_total("amphitheater_sales")  # the one series the rows split out
+        points, untracked = daily_series(
+            current, value_for, granularity, segment=segment_cleaned, by_segment=by_segment
+        )
+        if untracked and cleaned in _EVENT_METRICS:
+            untracked = _PER_EVENT_NOTE
         unit = (
             self._currency
             if cleaned in _MONEY_METRICS
@@ -493,8 +491,9 @@ class MockTicketingMerchant(MerchantBackend):
             unit=unit,
             granularity="week" if granularity == "week" else "day",
             period=label,
-            segment="amphitheater" if amphitheater else segment_cleaned,
+            segment="amphitheater" if by_segment else segment_cleaned,
             points=points,
+            note=untracked or window_note,
         )
 
     async def get_campaign_performance(
@@ -527,7 +526,7 @@ class MockTicketingMerchant(MerchantBackend):
                 session_id=session.session_id, user_id="merchant-portal"
             )
             products = await self.storefront.search_products(
-                shopper, query, SearchFilters(), limit=max(limit, 8)
+                shopper, query, SearchFilters(), limit=len(self.storefront.products)
             )
             listings = [
                 listing
@@ -540,6 +539,9 @@ class MockTicketingMerchant(MerchantBackend):
         self, session: MerchantSessionContext, listing_id: str
     ) -> ListingDetails | None:
         del session
+        return self._details(listing_id)
+
+    def _details(self, listing_id: str) -> ListingDetails | None:
         resolved = find_by_id(self._tier_event, listing_id)
         product = self.storefront.products.get(resolved) if resolved else None
         if product is None:
@@ -667,6 +669,7 @@ class MockTicketingMerchant(MerchantBackend):
             # The floor under any move: fees pass through untouched, and the face
             # value must keep covering the artist/house share.
             min_price=round(unit_cost * 1.05, 2) if unit_cost else None,
+            min_price_basis="cost" if unit_cost else None,
             max_price=round(product.price * 1.25, 2),
             max_price_delta_pct=self.config.max_price_delta_pct,
             max_promotion_discount_pct=self.config.max_promotion_discount_pct,
@@ -714,7 +717,7 @@ class MockTicketingMerchant(MerchantBackend):
             ChangeItem(
                 target=listing.listing_id,
                 field=name,
-                before=getattr(listing, name, listing.attributes.get(name)),
+                before=listing_field(listing, name),
                 after=value,
             )
             for name, value in fields.items()
@@ -733,7 +736,8 @@ class MockTicketingMerchant(MerchantBackend):
         items: list[PriceUpdateItem],
         note: str | None = None,
     ) -> StagedChange:
-        """All-in price moves; a price at or under the fee lines is refused."""
+        """All-in price moves; a price at or under the fee lines, or outside the range the
+        pricing context reports, is refused."""
         change_items = []
         margin_impact = 0.0
         margins: list[tuple[float, float]] = []
@@ -746,31 +750,33 @@ class MockTicketingMerchant(MerchantBackend):
             if resolved is None:
                 raise ValueError(f"no listing {item.listing_id}")
             product = self.storefront.products[resolved]
+            new_price = round_money(item.new_price, product.currency)
             fees = self._fees_sum(resolved)
-            if item.new_price <= fees:
+            if new_price <= fees:
                 # A guardrail refusal, which the model can quote; not a tool failure.
                 raise GuardrailViolation(
                     [
-                        f"{resolved}: ${item.new_price:.2f} is at or below the ${fees:.2f} of "
+                        f"{resolved}: ${new_price:.2f} is at or below the ${fees:.2f} of "
                         "itemized pass-through fees — the face value would be zero or negative; "
                         "price above the fee floor"
                     ]
                 )
+            context = await self.get_pricing_context(session, resolved)
+            if context is not None:
+                refuse_outside_range(resolved, new_price, context)
             if currency is None:
                 currency = product.currency
             pacing = self._tier_pacing(resolved) or {}
             weekly = pacing.get("recent_weekly_sales") or 0
-            margin_impact += (item.new_price - product.price) * weekly
+            margin_impact += (new_price - product.price) * weekly
             unit_cost = self._unit_cost(resolved)
             if unit_cost is not None:
                 margin_before = margin_pct(product.price, unit_cost)
-                margin_after = margin_pct(item.new_price, unit_cost)
+                margin_after = margin_pct(new_price, unit_cost)
                 margins.append((margin_before, margin_after))
-            notes.append(self._face_note(resolved, item.new_price))
+            notes.append(self._face_note(resolved, new_price))
             change_items.append(
-                ChangeItem(
-                    target=resolved, field="price", before=product.price, after=item.new_price
-                )
+                ChangeItem(target=resolved, field="price", before=product.price, after=new_price)
             )
         return self.ledger.stage(
             kind=ChangeKind.PRICE_UPDATE,
@@ -809,11 +815,9 @@ class MockTicketingMerchant(MerchantBackend):
                     "ACME Tickets doesn't pause tiers mid-sale in this example — "
                     "right-size the room with hold releases and pricing instead."
                 )
-            quantity = item.quantity or 0
+            quantity = item.quantity
             releasable = self._releasable(resolved)
             allocations = self._allocations.get(resolved, {})
-            if quantity < 1:
-                raise GuardrailViolation(["a release needs a quantity of seats"])
             if quantity > releasable:
                 # Same rule-refusal contract as the fee floor: the allocation math is
                 # the answer, and it must reach the operator as a guardrail message.
@@ -862,18 +866,13 @@ class MockTicketingMerchant(MerchantBackend):
     ) -> StagedChange:
         """A dated price step, down (early bird) or up (closeout), recorded as a window
         when applied; the standing price does not move and ``nights`` is ignored."""
-        try:
-            window_days = max(
-                1,
-                (date.fromisoformat(promotion.ends) - date.fromisoformat(promotion.starts)).days
-                + 1,
-            )
-        except ValueError:
-            window_days = 7
+        window = date.fromisoformat(promotion.ends) - date.fromisoformat(promotion.starts)
+        window_days = window.days + 1
         items = []
         margin_impact = 0.0
         margins: list[tuple[float, float]] = []
         notes: list[str] = []
+        pricing: dict[str, PricingContext] = {}
         currency: str | None = None
         for listing_id in promotion.listing_ids:
             resolved = find_by_id(self._tier_event, listing_id)
@@ -882,8 +881,12 @@ class MockTicketingMerchant(MerchantBackend):
             product = self.storefront.products[resolved]
             if currency is None:
                 currency = product.currency
+            if context := await self.get_pricing_context(session, resolved):
+                pricing[resolved] = context
             fees = self._fees_sum(resolved)
-            promo_price = round(product.price * (1 - promotion.discount_pct / 100), 2)
+            promo_price = round_money(
+                product.price * (1 - promotion.discount_pct / 100), product.currency
+            )
             if promo_price <= fees:
                 raise GuardrailViolation(
                     [
@@ -920,6 +923,7 @@ class MockTicketingMerchant(MerchantBackend):
             margin_before_pct=margins[0][0] if len(margins) == 1 else None,
             margin_after_pct=margins[0][1] if len(margins) == 1 else None,
             guardrail_notes=notes or None,
+            pricing=pricing,
         )
         self._promotion_windows[change.change_id] = {
             "starts": promotion.starts,
@@ -961,9 +965,19 @@ class MockTicketingMerchant(MerchantBackend):
                             "re-stage the release at the current balance"
                         ]
                     )
-        applied = self.ledger.apply(change_id, actor=session.operator)
+        refuse_reversed_campaign(self._campaigns, self.ledger.get(change_id))
+        applied = self.ledger.apply(change_id, actor=session.operator, live_value=self._live_value)
         self._apply_to_live_state(applied)
         return applied
+
+    def _live_value(self, item: ChangeItem) -> Any:
+        # A release is re-checked against the hold balances in apply_change above.
+        return live_item_value(
+            item,
+            campaigns=self._campaigns,
+            listing=self._details,
+            delta_fields=("on_sale_capacity",),
+        )
 
     async def discard_change(
         self,
@@ -990,11 +1004,12 @@ class MockTicketingMerchant(MerchantBackend):
     def _apply_to_live_state(self, change: StagedChange) -> None:
         """Write an applied change through: a release adds engine capacity; a price move
         updates the sticker and the face-value attribute together."""
+        if change.kind is ChangeKind.CAMPAIGN:
+            apply_campaign(self._campaigns, change)
+            return
         for item in change.items:
             product = self.storefront.products.get(item.target)
             if product is None:
-                if change.kind is ChangeKind.CAMPAIGN:  # campaign items target campaign ids
-                    apply_campaign_item(self._campaigns, item)
                 continue
             row = self._state_row(item.target)
             if change.kind is ChangeKind.PRICE_UPDATE:

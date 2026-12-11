@@ -8,7 +8,7 @@ stages every change and applies one only when the platform's approval prompt has
 answered. The agent sees what that server returns per call and nothing else.
 
 ```
-your portal  ──user.message──►  hosted agent (agent.yaml: model, system.md, skills)
+your portal  ──user.message──►  hosted agent (agent.yaml: model and effort, system.md, skills)
              ◄──agent.message, agent.custom_tool_use, requires_action──┘   │ MCP over HTTPS, credential from a vault
                                                                           ▼
                                     your infrastructure: merchant-mcp-server -> MerchantBackend
@@ -58,17 +58,13 @@ Then post `user.message` events to the session and read its event stream.
   `merchant_agent/tools/presentation.py`, fill in metric values, alert records, and the
   change diff by id from your own systems (`merchant_agent/enrichment.py` is the
   reference join), render it, and reply with a `user.custom_tool_result`. Every call,
-  `present_suggestions` included, needs a reply or the session waits; here the model
-  writes a closing line after the chips' result, and previews a staged change with
-  `present_change_preview`.
+  `present_suggestions` included, needs a reply or the session waits. The reply's text
+  arrives as the `agent.message` after the chips' result; here the model previews a
+  staged change with `present_change_preview`.
 - `session.status_idle` with `stop_reason: requires_action`: an `always_ask` tool is
   waiting. For `apply_change`, the change is already on a preview card; the operator's
   answer there becomes your `user.tool_confirmation`, and the server applies the change
   when it arrives. `save_memory` pauses the same way, so dispatch on the tool name.
-
-The grounding rules in `merchant_agent/grounding.py` and the staging follow-through
-reminder in `merchant_agent/gates.py` do not run on this path, because the platform owns
-tool choice and the turn; the prompt rules cover those turns.
 
 ## Tool permissions
 

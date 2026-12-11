@@ -131,6 +131,79 @@ def test_metric_alias_never_shadows_a_series_seen_under_the_raw_name():
     assert "value" not in entry
 
 
+def test_an_empty_series_leaves_the_pick_to_the_other_sources():
+    from merchant_agent.enrichment import resolve_metrics
+    from merchant_agent.tools.presentation import MetricPick
+    from merchant_agent.types import (
+        AnalysisFigure,
+        AnalysisResult,
+        BusinessSnapshot,
+        MerchantSessionState,
+        MetricSeries,
+    )
+
+    state = MerchantSessionState()
+    state.remember_snapshot(BusinessSnapshot(period="last_7_days", sales=17338.0, orders=386))
+    names = ("revenue", "repeat_rate", "returns")
+    for name in names:
+        state.remember_series(MetricSeries(metric=name, period="last_30_days", points=[]))
+    state.remember_analysis(
+        AnalysisResult(
+            question="Repeat buyers",
+            headline="Repeat buyers",
+            figures=[AnalysisFigure(label="repeat_rate", value=12.5)],
+        )
+    )
+    tiles, missing = resolve_metrics(state, [MetricPick(metric=name) for name in names])
+    assert [(t["metric"], t["value"]) for t in tiles] == [("sales", 17338.0), ("repeat_rate", 12.5)]
+    assert missing == ["returns"]
+
+
+def test_a_card_reading_the_snapshot_is_labelled_with_the_snapshot_period():
+    from merchant_agent.enrichment import partial_metrics
+    from merchant_agent.types import (
+        AnalysisFigure,
+        AnalysisResult,
+        BusinessSnapshot,
+        MerchantSessionState,
+        MetricSeries,
+    )
+
+    state = MerchantSessionState()
+    state.remember_snapshot(
+        BusinessSnapshot(period="2026-07-01/2026-07-07", sales=17338.0, orders=386)
+    )
+    state.remember_series(
+        MetricSeries(
+            metric="traffic",
+            period="2026-06-08/2026-07-07",
+            points=[{"date": "2026-07-01", "value": 900.0}],
+        )
+    )
+    # The sales tile carries the snapshot's figure, so the card names the snapshot's week.
+    mixed = partial_metrics(
+        {"period": "last_30_days", "picks": [{"metric": "sales"}, {"metric": "traffic"}]}, state
+    )
+    assert mixed["period"] == "2026-07-01/2026-07-07"
+    # A card of series alone keeps the period the call gave, and takes the snapshot's
+    # when it gave none.
+    series_only = {"picks": [{"metric": "traffic"}]}
+    assert (
+        partial_metrics(series_only | {"period": "last_30_days"}, state)["period"] == "last_30_days"
+    )
+    assert partial_metrics(series_only, state)["period"] == "2026-07-01/2026-07-07"
+    # An analysis figure that shares a snapshot figure's label is not a snapshot tile.
+    state.remember_analysis(
+        AnalysisResult(
+            question="Quarter sales",
+            headline="Quarter sales",
+            figures=[AnalysisFigure(label="sales", value=90210.0)],
+        )
+    )
+    quarter = partial_metrics({"period": "Q2", "picks": [{"metric": "Q2 sales"}]}, state)
+    assert quarter["metrics"][0]["value"] == 90210.0 and quarter["period"] == "Q2"
+
+
 def test_digest_payload_requires_kind_and_headline():
     payload = PresentDigestPayload.model_validate(
         {
@@ -251,3 +324,58 @@ def test_change_preview_weekday_reconciliation_matches_whole_words_only():
     wrong_full = {"note": "Starts Saturday, July 12.", "change": dict(_PROMO_CHANGE)}
     assert reconcile_change_preview_weekdays(wrong_full) is not None
     assert "note" not in wrong_full
+
+
+def test_a_pick_naming_a_segment_gets_that_series_and_not_the_store_wide_figure():
+    from merchant_agent.enrichment import resolve_metrics
+    from merchant_agent.types import (
+        BusinessSnapshot,
+        Campaign,
+        MerchantSessionState,
+        MetricSeries,
+    )
+
+    state = MerchantSessionState()
+    state.remember_snapshot(BusinessSnapshot(period="last_7_days", sales=17338.0, orders=386))
+    point = {"date": "2026-07-01", "value": 2100.0}
+    state.remember_series(MetricSeries(metric="sales", segment="kids-room", points=[point]))
+    picks = [{"metric": "sales"}, {"metric": "sales kids-room"}]
+    payload = PresentMetricsPayload.model_validate({"picks": picks})
+    (total, segment), missing = resolve_metrics(state, payload.picks)
+    assert missing == []
+    assert (total["metric"], total["value"]) == ("sales", 17338.0)
+    assert segment["metric"] == "sales — kids-room" and segment["series"]["points"]
+    # A campaign whose name holds the segment is still the campaign.
+    state.remember_campaigns(
+        [
+            Campaign(
+                campaign_id="c-1", name="Kids-room sale", status="active", budget=500.0, spend=40.0
+            )
+        ]
+    )
+    state.remember_series(MetricSeries(metric="spend", segment="kids-room", points=[point]))
+    payload = PresentMetricsPayload.model_validate({"picks": [{"metric": "Kids-room sale spend"}]})
+    ((tile,), _) = resolve_metrics(state, payload.picks)
+    assert tile["value"] == 40.0
+
+
+def test_a_measure_word_in_a_campaign_name_does_not_pick_the_measure():
+    from merchant_agent.enrichment import resolve_campaign_metric
+    from merchant_agent.types import Campaign, MerchantSessionState
+
+    state = MerchantSessionState()
+    state.remember_campaigns(
+        [
+            Campaign(
+                campaign_id="c-1",
+                name="Revenue Rescue",
+                status="active",
+                budget=500.0,
+                spend=50.0,
+                revenue=900.0,
+            )
+        ]
+    )
+    assert resolve_campaign_metric(state, "Revenue Rescue spend")["value"] == 50.0
+    assert resolve_campaign_metric(state, "Revenue Rescue revenue")["value"] == 900.0
+    assert resolve_campaign_metric(state, "Revenue Rescue (c-1) spend")["value"] == 50.0

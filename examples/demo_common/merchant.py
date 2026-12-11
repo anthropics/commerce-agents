@@ -43,7 +43,6 @@ from merchant_agent import (
     PricingContext,
     StagedChange,
 )
-from merchant_agent.executor import MerchantToolExecutor
 from merchant_agent_runtime import MerchantAgent
 
 from .host import DemoStorefront, append_user_turn, stream_turn
@@ -116,14 +115,17 @@ def build_merchant_router(
     agent: MerchantAgent,
     identity: MerchantIdentity,
     example_dir: str,
+    sessions: SessionStore[MerchantSessionState] | None = None,
     overview_extras: Callable[[], dict[str, Any]] | None = None,
     portal_reads: Mapping[str, Callable[[], Any]] | None = None,
 ) -> APIRouter:
     """The router above, over an agent the vertical has already constructed.
     ``overview_extras`` supplies the vertical's own home-page keys on ``/overview``;
-    ``portal_reads`` maps a path to a callable (sync or async) served as a scoped GET."""
+    ``portal_reads`` maps a path to a callable (sync or async) served as a scoped GET.
+    A deployment passes its ``SessionStore`` subclass as ``sessions``; left out, session
+    records stay in this process's memory."""
     memory_store = cast(MemoryStore, agent.memory.store)
-    sessions: SessionStore[MerchantSessionState] = SessionStore(MerchantSessionState)
+    sessions = sessions if sessions is not None else SessionStore(MerchantSessionState)
     CurrentSession = session_dependency(sessions, "/api/merchant/session")
     router = APIRouter()
 
@@ -245,7 +247,7 @@ def build_merchant_router(
             record.state.approved_change_ids.add(change_id)
         else:
             record.state.host_action_change_ids.add(change_id)
-        executor = MerchantToolExecutor(
+        executor = agent.executor_class(
             backend=backend,
             config=agent.config,
             skills=agent.skills,

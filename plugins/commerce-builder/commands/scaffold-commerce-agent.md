@@ -17,15 +17,15 @@ runs.
 1. The current repo is the reference when `shopping-agent/core/shopping_agent/backend.py` exists;
    otherwise use a local clone, or clone `https://github.com/anthropics/commerce-agents.git` under
    `/tmp`. Note the tag or commit for Step 2b.
-2. Read these before writing code; on the prototype lane (Step 2), only the role's `backend.py`,
-   `types.py`, and `config.py`, `docs/backends.md`, `examples/retail/api/agent_config.py`, and
-   the role's mock.
+2. Read these before writing code. The prototype lane (Step 2) needs only the role's `backend.py`,
+   `types.py`, `config.py`, and mock, plus `docs/backends.md` and
+   `examples/retail/api/agent_config.py`.
    - `commerce-common/commerce_common/__init__.py`, then `fencing.py`, `execution.py`,
-     `presentation.py`, `grounding.py`, `memory.py`, and `streaming.py`;
+     `presentation.py`, `prompt_assembly.py`, `memory.py`, and `streaming.py`;
      `examples/demo_common/host.py` and `sessions.py`; `examples/retail/api/main.py` and
      `agent_config.py`.
    - In `shopping-agent/core/shopping_agent/` or `merchant-agent/core/merchant_agent/`:
-     `backend.py`, `config.py`, `prompt.py`, `tools/registry.py`, `gates.py`, `grounding.py`,
+     `backend.py`, `config.py`, `prompt.py`, `tools/registry.py`, `gates.py`,
      `executor.py`, and the merchant's `changes.py`; `ShoppingAgent` or `MerchantAgent` in the
      role's `runtime-messages-api/*/orchestrator.py`; the role's five flows in `skills/`.
    - Shopping agent: `examples/demo_common/storefront.py`; `MockRetail` in
@@ -86,7 +86,7 @@ export is an answer); default the rest, with the console as the shell.
    or the host at render time).
    (Default: one UI, `components`, no existing cards, the checkout handoff recorded as a TODO.)
 10. Domain: what they sell or operate, and the nearest directory under `examples/`. Sets
-    `domain_search_notes` and the lexicon additions in Step 3. Then the catalog's shape, per
+    `domain_search_notes` and `domain_rules` in Step 3. Then the catalog's shape, per
     `docs/backends.md`: (a) whether anything is sold with options (size, color, tier), how the
     platform models it (parent and child records, rows linked by a group key, or a product shell
     with variants), and the largest family's variant count; (b) whether a price depends on the
@@ -113,21 +113,21 @@ Play the plan back in one message and get a yes before writing code:
 - Layout: packages imported or ported, the module name and location, how it joins lint and tests.
 - Shell and client: the shape from Step 3, the client class, the model ids.
 - Identity binding per surface.
-- Backend methods: live, sandbox, fixture, stub (to be wired), or absent; the config switches
-  the last one turns off and the tools a stub leaves answering "unavailable" (Step 3's table).
+- Backend methods: live, sandbox, fixture, stub (to be wired), or absent; which config switch turns
+  off each absent system, and which tools each stub leaves answering "unavailable" (Step 3's table).
 - Sessions: the store the record joins and where it is written back (request end and stream end).
 - Posture (single store, marketplace, referral); per surface, the renderer mode and, for a UI,
   the component table from Step 3 (each component: its existing card, or a new one); the
   checkout handoff.
 - v1 index: flows indexed; flows copied and unindexed, with the reason.
-- Gates: fencing, provenance, caps, grounding, the prompt-stability test; merchant agent:
+- Gates: fencing, provenance, caps, the prompt-stability test; merchant agent:
   guardrails, host approval, and the approval surface.
-- Assumptions taken for skipped questions; the reference tag or commit, and the path of the clone
-  the hosted path's `managed-agents/` directory and `scripts/deploy_managed_agent.sh` are read from.
+- Assumptions taken for skipped questions; the reference tag or commit, and where the clone lives,
+  since the hosted path reads `managed-agents/` and `scripts/deploy_managed_agent.sh` from it.
 
 Name the skill behind each line where one applies. On yes, write the plan into the project's
 `CLAUDE.md` under `## Commerce agent decision record` (a subsection per agent when both), with
-`domain_search_notes` and the lexicon additions; record the auth mechanism and the principal's
+`domain_search_notes` and `domain_rules`; record the auth mechanism and the principal's
 source, never a credential. `/add-commerce-flow` and `/author-commerce-evals` read this section;
 update it when a decision changes.
 
@@ -155,7 +155,7 @@ compare-and-set on the version; expiry is the store's. The request dependency wr
 back when the request ends and `stream_turn` when the stream ends, so routes do not call `save`;
 code holding a record outside a request (a fan-out, seeding) calls it itself. `storefront.py` and
 `merchant.py` stay in the reference; most of each serves the demo web apps. The service writes its
-own routes: session start, passing question 6's principal to `SessionStore.start` (the line
+own routes: session start, passing question 6's principal to `SessionStore.start` (the line that
 authentication replaces); chat, streaming the turn's `AgentEvent`s through `to_sse`; memory, via
 `install_memory_routes` in `demo_common/memory.py`; merchant agent, apply and discard, as
 `change_action` does. A buffered shell returns one turn's events, less `ui_partial`, in one
@@ -172,13 +172,13 @@ session context; the example host's `datetime.now()` is the server's clock.
 in `commerce_common/streaming.py`, and `turn.ts` shows a `ui_partial` replaced by its `ui`. Write
 the surface's component table into the record, one row per component in the role's
 `PRESENTATION_COMPONENTS` (`enrichment.py`; the payload model in `tools/presentation.py` is the
-card's props): the card question 9 found, or a new one; `present_suggestions` renders as chips on
+card's props): the existing card from question 9, or a new one; `present_suggestions` renders as chips on
 the composer. Shopping agent: the `checkout` card hands off to question 9's answer (a route, a hosted checkout URL,
 or a per-seller handoff), a stub with a TODO until then. A project without a frontend starts from the `examples/retail/` web apps over
 `examples/web-shared/` (`npm ci` in `examples/`).
 
-**Fixture-backed backend.** With an export and no systems, write the backend as `MockRetail` or
-`MockRetailMerchant` is written, loading the export where they load
+**Fixture-backed backend.** With an export and no systems, write the backend as `MockRetail` and
+`MockRetailMerchant` are written, loading the export where they load
 `examples/demo_common/storefront_fixtures.py` or `merchant_fixtures.py`; index the flows the data
 supports and record "fixture-backed".
 
@@ -190,7 +190,7 @@ supports and record "fixture-backed".
   backend               backend.py
   tools                 tools/registry.py, in the same order
   fencing               commerce_common/fencing.py, fencing.py
-  gates, grounding      commerce_common/grounding.py, gates.py, grounding.py
+  gates                 gates.py
   presentation          commerce_common/presentation.py, enrichment.py
   executor, streaming   commerce_common/execution.py, commerce_common/streaming.py, executor.py
   changes               changes.py (merchant agent)
@@ -209,7 +209,7 @@ Port `test_prompt.py` and `test_gates.py` from the role's `core/tests/` (fixture
 
   | System | Flow indexed | Method and config |
   |---|---|---|
-  | absent | no | the config switch goes off (`enable_cart`, `enable_orders`, `enable_policies`, `enable_fulfillment` on `ShoppingAgentConfig`; `enable_listing_edits`, `enable_inventory`, `enable_pricing`, `enable_campaigns` on `MerchantAgentConfig`), which removes that system's tools, prompt lines, and grounding rule on every path; the method raises `NotImplementedError` so nothing calls it by accident |
+  | absent | no | the config switch goes off (`enable_cart`, `enable_orders`, `enable_policies`, `enable_fulfillment` on `ShoppingAgentConfig`; `enable_listing_edits`, `enable_inventory`, `enable_pricing`, `enable_campaigns` on `MerchantAgentConfig`), which removes that system's tools and prompt lines on every path; the method raises `NotImplementedError` so nothing calls it by accident |
   | not yet wired | no | the switch stays on; shopping: raises, and the executor answers that the tool is temporarily unavailable; merchant: raises `ChangeNotApplicable` naming the system |
   | live or sandbox | yes | calls the system |
   | live | no | reads call the system; merchant `stage_*` methods raise `ChangeNotApplicable` |
@@ -240,17 +240,16 @@ Port `test_prompt.py` and `test_gates.py` from the role's `core/tests/` (fixture
 - Domain search dimensions go in `SearchFilters.attributes`, described in `domain_search_notes`,
   and a price that depends on a date or an account says so in `Product.attributes`;
   the schema stays as it is.
-- Extend the lexicon tuples: `policy_intent_terms`, `order_intent_terms`, and
-  `product_id_patterns` on `ShoppingAgentConfig`; `metrics_intent_terms` and `change_intent_terms`
-  on `MerchantAgentConfig`; assigning a tuple replaces the defaults. The guardrail tuples
-  `protected_fields`, `price_bearing_fields`, and `listing_update_blocked_fields` are extended the
-  same way.
+- Shopping agent: the domain's own conduct rules go in `domain_rules`, one prompt bullet each
+  (the travel, telecom, and entertainment examples set them). Merchant agent: extend the guardrail
+  tuples `protected_fields`, `price_bearing_fields`, and `listing_update_blocked_fields`; assigning
+  a tuple replaces the defaults.
 - Merchant agent: the config carries question 8's `require_host_approval` and
   `approval_surface`, and the record states who enforces approval. With host approval, host code
   sets the mark, as `change_action` does (commerce-merchant-operations skill); `apply_change` in
   the backend performs the platform write either way.
 - No payment or order-placement code: `checkout` renders the cart for the host's own flow.
-- Fencing, provenance, and grounding come with the imported executor and runtime and stay on
+- Fencing and provenance come with the imported executor and runtime and stay on
   (commerce-trust-safety skill, identity included).
 - Skills are copied unchanged; prompt, tools, and index are built once per process
   (commerce-architecture skill for the layer table, commerce-prompt-caching for the cache rules).
@@ -266,7 +265,7 @@ Port `test_prompt.py` and `test_gates.py` from the role's `core/tests/` (fixture
    the turn, which proves question 3's store.
 3. With credentials for question 4's platform, run one turn on the real client and show the reply.
 4. Grep the shell: after session start, requests carry the session id alone; no request field or
-   tool argument names a user, merchant, or operator (commerce-trust-safety rule 12).
+   tool argument names a user, merchant, or operator (commerce-trust-safety rule 10).
 5. Print what to do next:
    - commit the scaffold with the decision record;
    - confirm `requirements.txt` pins the packages at the recorded ref or vendors them;

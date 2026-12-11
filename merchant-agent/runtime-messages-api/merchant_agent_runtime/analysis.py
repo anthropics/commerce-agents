@@ -26,7 +26,12 @@ from commerce_common.execution import without_status
 from commerce_common.prompt_assembly import with_tool_cache_control
 from commerce_common.skills import SkillRegistry
 from commerce_common.streaming import AgentEvent
-from commerce_common.turn import accumulate_usage, log_model_call
+from commerce_common.turn import (
+    UNREADABLE_INPUT_TEXT,
+    accumulate_usage,
+    assistant_message,
+    log_model_call,
+)
 from merchant_agent import (
     AnalysisResult,
     AnalysisTable,
@@ -198,11 +203,20 @@ class AnalysisRunner:
         step = 0
         last_tool_names: list[str] = []
 
-        while iterations < self._config.max_analysis_iterations:
+        config = self._config
+        if config.analysis_model:  # the thinking fields follow the model that gets the request
+            config = config.model_copy(
+                update={
+                    "model": config.analysis_model,
+                    "underlying_model": None,
+                    "thinking_mode": "adaptive",  # the one mode every model accepts
+                }
+            )
+        while iterations < config.max_analysis_iterations:
             step += 1
             self._auto_progress(context, step, last_tool_names)
             request: dict[str, Any] = {
-                "model": self._config.analysis_model or self._config.model,
+                "model": config.model,
                 "max_tokens": self._config.analysis_max_tokens,
                 "system": [
                     {
@@ -213,7 +227,7 @@ class AnalysisRunner:
                 ],
                 "tools": self._tools,
                 "messages": messages,
-                **self._config.thinking_request_fields(),
+                **config.thinking_request_fields(),
             }
             if container_id is not None:
                 request["container"] = container_id
@@ -232,12 +246,8 @@ class AnalysisRunner:
             container = getattr(response, "container", None)
             if container is not None and getattr(container, "id", None):
                 container_id = container.id
-            content_dicts = [
-                block.model_dump(exclude_none=True, exclude={"citations"})
-                for block in response.content
-            ]
-            if content_dicts:
-                messages.append({"role": "assistant", "content": content_dicts})
+            if (reply := assistant_message(response)) is not None:
+                messages.append(reply)
 
             # Answered whatever the stop reason: a paused sandbox turn with a pending
             # client call is rejected on resume unless the call has its result.
@@ -276,7 +286,9 @@ class AnalysisRunner:
             tool_results: list[dict[str, Any]] = []
             for block in tool_uses:
                 tool_input = dict(block.input or {})
-                if block.name == SUBMIT_ANALYSIS_TOOL:
+                if response.stop_reason == "max_tokens" and block is response.content[-1]:
+                    result_text, is_error = UNREADABLE_INPUT_TEXT, True  # cut off mid-input
+                elif block.name == SUBMIT_ANALYSIS_TOOL:
                     try:
                         submitted = AnalysisResult.model_validate(tool_input)
                         result_text, is_error = "Analysis submitted.", False

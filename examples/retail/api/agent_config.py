@@ -18,6 +18,7 @@ def build_shopping_config() -> ShoppingAgentConfig:
         brand_name="ACME",
         assistant_name="ACME Assistant",
         brand_voice="professional, warm, and brief",
+        domain_rules=(),  # no account context
     )
 
 

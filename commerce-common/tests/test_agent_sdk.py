@@ -120,6 +120,19 @@ async def test_ground_skips_a_tool_that_raises_or_answers_with_nothing(caplog):
     assert record.exc_info is not None and isinstance(record.exc_info[1], RuntimeError)
 
 
+async def test_ground_runs_a_rule_once_per_input_and_heads_each_answer_with_its_intro():
+    toolset = _toolset()
+    several = GroundingRule(
+        "ids",
+        "read",
+        lambda c, t, s: [{"id": token} for token in t.split()] or None,
+        lambda args: f"Record {args['id']}:",
+    )
+    grounded = await ground("a b", (several,), None, None, toolset.executor)
+    assert grounded == "a b\n\nRecord a:\nread result\n\nRecord b:\nread result"
+    assert toolset.executor.calls == [("read", {"id": "a"}), ("read", {"id": "b"})]
+
+
 async def test_ground_leaves_a_message_no_rule_fires_on_untouched():
     toolset = _toolset()
     assert await ground("nothing here", RULES, None, None, toolset.executor) == "nothing here"

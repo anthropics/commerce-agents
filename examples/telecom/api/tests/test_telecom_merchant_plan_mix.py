@@ -1,8 +1,6 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
 
-from commerce_common.presentation import invalid_payload_prefix
-
 
 async def test_enrichment_fills_the_panel_from_backend_data(merchant_executor):
     result = await merchant_executor.execute(
@@ -68,7 +66,7 @@ async def test_all_unknown_ids_are_refused(merchant_executor):
 async def test_invalid_payloads_are_soft_errors(merchant_executor):
     missing_ids = await merchant_executor.execute("present_plan_mix", {"notes": {}})
     assert missing_ids.is_error
-    assert missing_ids.result_text.startswith(invalid_payload_prefix("present_plan_mix"))
+    assert missing_ids.result_text.startswith("present_plan_mix arguments were invalid — ")
 
     too_many = await merchant_executor.execute(
         "present_plan_mix", {"plan_ids": [f"AM-PLAN-10{i}" for i in range(9)]}

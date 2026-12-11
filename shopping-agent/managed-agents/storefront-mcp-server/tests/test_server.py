@@ -41,6 +41,20 @@ async def test_held_calls_are_plain_results_failures_set_is_error_and_reads_are_
         assert not added.isError and f"Added {YOGA_MAT}" in result_text(added)
 
 
+async def test_a_malformed_argument_reaches_the_executor_and_is_answered_by_field():
+    async with create_connected_server_and_client_session(server()) as client:
+        calls = {
+            "add_to_cart": ({"product_id": YOGA_MAT, "quantity": "two"}, "quantity"),
+            "search_products": ({"query": "yoga mat", "filters": "under 50"}, "filters"),
+            "get_fulfillment_options": ({"product_ids": 7}, "product_ids"),
+        }
+        for name, (arguments, field) in calls.items():
+            result = await client.call_tool(name, arguments)
+            assert result.isError, name
+            assert f"{name} arguments were invalid — {field}: " in result_text(result), name
+            assert "validation error" not in result_text(result), name
+
+
 async def test_provenance_is_scoped_to_the_connection_but_the_cart_is_shared():
     shared = server()
     async with create_connected_server_and_client_session(shared) as first:
@@ -55,6 +69,6 @@ async def test_provenance_is_scoped_to_the_connection_but_the_cart_is_shared():
         updated = await second.call_tool(
             "update_cart_item", {"product_id": YOGA_MAT, "quantity": 3}
         )
-        assert "Updated quantity" in result_text(updated)
+        assert "Quantity set to 3" in result_text(updated)
         removed = await second.call_tool("remove_from_cart", {"product_id": YOGA_MAT})
         assert "Removed" in result_text(removed)

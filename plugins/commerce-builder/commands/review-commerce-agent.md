@@ -51,13 +51,13 @@ already matches says so. The patterns:
 | A router or one agent per domain | One model per conversation; procedures as skills | commerce-architecture; `stream_turn` in the role's `orchestrator.py`, `SkillRegistry` in `commerce_common/skills.py`, the role's `skills/` |
 | A most-turns rule in a skill; one tool's rule in the prompt | Each rule at the layer matching how often it applies | commerce-architecture, the layer table; `build_static_system` in the role's `prompt.py`, `build_tools` in `tools/registry.py` |
 | Thin tools; results passed through | One method per system, typed results; nothing charges | commerce-architecture; the role's `backend.py`, `tools/registry.py` |
-| System text or tools built per request; no cache reads on turn two | Static text and tools built once per process; a context block; three cache marks | commerce-prompt-caching; `commerce_common/prompt_assembly.py`, `build_dynamic_context` in the role's `prompt.py`, the byte test in `tests/test_role_registries.py` |
+| System text or tools built per request; no cache reads on turn two | Static text and tools built once per process; a context message per turn; append-only history; three cache marks | commerce-prompt-caching; `commerce_common/prompt_assembly.py`, `build_dynamic_context` in the role's `prompt.py`, the byte test in `tests/test_role_registries.py` |
 | Third-party text read as-is | Sanitized, fenced, capped | commerce-trust-safety 1–4; `Fence` in `commerce_common/fencing.py`, the role's `fencing.py` |
-| A write takes any id; caps in prompt text | Seen ids, caps, and a lock in code; held calls name the gate | commerce-trust-safety 5–9 and 18; the role's `gates.py`, the state model in `types.py` |
-| Grounding by instruction | The read forced in code on the first round | commerce-trust-safety 10–11; `commerce_common/grounding.py`, the role's `grounding.py` |
+| A write takes any id; caps in prompt text | Seen ids, caps, and a lock in code; held calls name the gate | commerce-trust-safety 5–9 and 16; the role's `gates.py`, the state model in `types.py` |
+| Figures, terms, or order facts stated without a read | A prompt rule ties each to a tool result in this conversation; eval cases grade it | `build_static_system` in the role's `prompt.py`; commerce-evals |
 | Components parsed out of text | A tool per component, filled on the server, one `ui` event each | commerce-ui-tools; `commerce_common/presentation.py`, the role's `enrichment.py` and `tools/presentation.py`, `examples/web-shared/protocol.ts` |
-| A user id in the request; state rebuilt per request | Principal bound at session start; state saved with the session | commerce-trust-safety 8 and 12; `examples/demo_common/sessions.py` |
-| Facts remembered without a filter | Schema-validated facts through one write filter | commerce-trust-safety 14–17; `commerce_common/memory.py` |
+| A user id in the request; state rebuilt per request | Principal bound at session start; state saved with the session | commerce-trust-safety 8 and 10; `examples/demo_common/sessions.py` |
+| Facts remembered without a filter | Schema-validated facts through one write filter | commerce-trust-safety 12–15; `commerce_common/memory.py` |
 | Merchant writes applied by the model | Staged; guardrails; applied on the host's mark | commerce-merchant-operations; `merchant_agent/changes.py`, `merchant_agent/gates.py` |
 | No suite, or whole-conversation cases | Constructed state, one turn, code graders, a replay gate | commerce-evals; `/author-commerce-evals` |
 

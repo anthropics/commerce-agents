@@ -10,11 +10,12 @@ Messages API runtime, the Agent SDK toolset, and the MCP server all call ``execu
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, TypeVar
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from .delegation import DelegateExtension, DelegationContext
 from .fencing import Fence, sanitize_label, truncate_display
@@ -23,59 +24,135 @@ from .presentation import (
     EnrichmentContext,
     PresentationComponent,
     PresentationExtension,
+    invalid_payload_prefix,
     run_presentation,
 )
 from .skills import SkillRegistry
 from .streaming import AgentEvent, ToolOutcome
+from .types import MemoryCategory
 
 logger = logging.getLogger(__name__)
 
 LOAD_SKILL = "load_skill"
 
 # Every tool that is not a presentation tool takes an optional ``status`` first: a few
-# words the person waiting sees while the call runs. It is the model's, so it is
-# sanitized like any display string; it never reaches a backend, a gate, memory, or a
-# tool result.
+# words the person waiting sees while the call runs. The schema carries the bare field;
+# ``status_rule`` is the one sentence that describes it, for the role's prompt. The line
+# is the model's, so it is sanitized like any display string; it never reaches a backend,
+# a gate, memory, or a tool result.
 STATUS_FIELD = "status"
 STATUS_MAX_CHARS = 60
 
 Handler = Callable[[dict[str, Any]], Awaitable[ToolOutcome]]
 ArgumentT = TypeVar("ArgumentT", bound=BaseModel)
+ValueT = TypeVar("ValueT")
 
 
 class InvalidArguments(ValueError):
-    """A tool argument failed its schema; ``execute`` answers by naming the fields."""
+    """A tool argument failed its schema or a handler's own check of it; ``execute``
+    answers by naming each field with its issue. ``invalid`` is the ``ValidationError``
+    or the handler's issue in words; ``field`` is where the checked value sits in the
+    call's arguments (``quantity``, ``filters``, ``items.0``) and prefixes each issue's
+    own path, so an issue on the value as a whole still has a location."""
 
-    def __init__(self, invalid: ValidationError) -> None:
-        super().__init__(str(invalid))
+    def __init__(self, invalid: ValidationError | str, field: str | None = None) -> None:
+        found = (
+            [(error["loc"], error["msg"]) for error in invalid.errors()]
+            if isinstance(invalid, ValidationError)
+            else [((), invalid)]
+        )
+        prefix = (field,) if field else ()
+        self.issues = "; ".join(
+            _issue(".".join(str(part) for part in (*prefix, *loc)), message)
+            for loc, message in found
+        )
+        super().__init__(self.issues)
         self.invalid = invalid
 
 
-def parse_argument(model: type[ArgumentT], value: Any) -> ArgumentT:
-    """Validate one model-supplied argument. Only a failure raised here is reported as
-    bad arguments; a ``ValidationError`` from anywhere else in a handler (a backend
-    building its own models) is a backend failure like any other."""
+def _issue(location: str, message: str) -> str:
+    return f"{location}: {message}" if location else message
+
+
+def parse_argument(model: type[ArgumentT], value: Any, field: str | None = None) -> ArgumentT:
+    """Validate one model-supplied argument; ``field`` locates it in the call's arguments
+    when it is not the whole input. Only a failure raised here or by the typed helpers
+    below is reported as bad arguments; a ``ValidationError`` from anywhere else in a
+    handler (a backend building its own models) is a backend failure like any other."""
     try:
         return model.model_validate(value)
     except ValidationError as invalid:
-        raise InvalidArguments(invalid) from invalid
+        raise InvalidArguments(invalid, field) from invalid
 
 
-def clamp_limit(raw: Any, default: int, ceiling: int) -> int:
-    """A model-supplied count clamped to ``1..ceiling``; missing or zero means ``default``."""
-    return max(1, min(int(raw or default), ceiling))
+def _checked(adapter: TypeAdapter[ValueT], raw: Any, field: str) -> ValueT:
+    try:
+        return adapter.validate_python(raw)
+    except ValidationError as invalid:
+        raise InvalidArguments(invalid, field) from invalid
 
 
-def with_status(tool: dict[str, Any], reader: str) -> dict[str, Any]:
-    """``tool`` with ``status`` as its first property, optional; ``reader`` is who sees
-    the line ("the customer", "the operator")."""
+_INTEGER = TypeAdapter(int)
+_ARRAY = TypeAdapter(list[Any])
+_OBJECT = TypeAdapter(dict[str, Any])
+_MEMORY_CATEGORY = TypeAdapter(MemoryCategory)
+
+
+def integer_argument(raw: Any, field: str, default: int | None = None) -> int:
+    """A model-supplied integer argument named ``field``. ``"3"`` and ``3.0`` count as 3;
+    ``"two"``, ``2.5``, a boolean, or a list is a bad argument, and so is a missing value
+    when there is no ``default``."""
+    if raw is None and default is not None:
+        return default
+    if isinstance(raw, bool):
+        raise InvalidArguments("Input should be a valid integer", field)
+    return _checked(_INTEGER, raw, field)
+
+
+def _decoded(raw: Any) -> Any:
+    """A structure the model sent as JSON text, decoded; any other value as it came."""
+    if not isinstance(raw, str):
+        return raw
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return raw
+
+
+def list_argument(raw: Any, field: str) -> list[Any]:
+    """A model-supplied array argument named ``field``, also when it arrives as JSON
+    text. Missing means empty; a lone string, number, or object in its place is a bad
+    argument rather than a list of one or of its characters."""
+    return [] if raw is None else _checked(_ARRAY, _decoded(raw), field)
+
+
+def object_argument(raw: Any, field: str) -> dict[str, Any]:
+    """A model-supplied object argument named ``field``, also when it arrives as JSON
+    text. Missing means empty; any other shape is a bad argument."""
+    return {} if raw is None else _checked(_OBJECT, _decoded(raw), field)
+
+
+def clamp_limit(raw: Any, default: int, ceiling: int, *, field: str = "limit") -> int:
+    """A model-supplied count named ``field`` clamped to ``1..ceiling``; missing, empty, or
+    zero means ``default``."""
+    return max(1, min(integer_argument(raw or None, field, default) or default, ceiling))
+
+
+def status_rule(reader: str) -> str:
+    """The prompt sentence for the ``status`` line; ``reader`` is who sees it ("the
+    customer", "the operator")."""
+    return (
+        f"Every tool but the presentation tools takes an optional {STATUS_FIELD}: a few "
+        f"plain words {reader} sees while the call runs, saying what you are doing for "
+        "them, with no tool or system names."
+    )
+
+
+def with_status(tool: dict[str, Any]) -> dict[str, Any]:
+    """``tool`` with ``status`` as its first property, optional and undescribed; the
+    role's prompt carries ``status_rule``."""
     schema = dict(tool["input_schema"])
-    status = {
-        "type": "string",
-        "maxLength": STATUS_MAX_CHARS,
-        "description": f"A few plain words {reader} sees while this runs, saying what you "
-        "are doing for them; no tool or system names.",
-    }
+    status = {"type": "string", "maxLength": STATUS_MAX_CHARS}
     schema["properties"] = {STATUS_FIELD: status, **schema.get("properties", {})}
     return {**tool, "input_schema": schema}
 
@@ -95,12 +172,8 @@ def contracts_by_name(tools: Sequence[Mapping[str, Any]]) -> dict[str, Mapping[s
     return {str(tool["name"]): tool for tool in tools if "input_schema" in tool}
 
 
-def invalid_arguments_text(name: str, invalid: ValidationError) -> str:
-    issues = "; ".join(
-        f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
-        for error in invalid.errors()
-    )
-    return f"{name} arguments were invalid — {issues}. Adjust and call it again."
+def invalid_arguments_text(name: str, invalid: InvalidArguments) -> str:
+    return f"{invalid_payload_prefix(name)} — {invalid.issues}. Adjust and call it again."
 
 
 class BaseToolExecutor:
@@ -215,7 +288,7 @@ class BaseToolExecutor:
         try:
             return await self.dispatch(name, dict(tool_input or {}))
         except InvalidArguments as invalid:
-            return ToolOutcome.error(invalid_arguments_text(name, invalid.invalid))
+            return ToolOutcome.error(invalid_arguments_text(name, invalid))
         except Exception as error:  # a tool failure must not end the turn
             if (outcome := self.domain_error(error)) is not None:
                 return outcome
@@ -224,10 +297,10 @@ class BaseToolExecutor:
 
     async def dispatch(self, name: str, tool_input: dict[str, Any]) -> ToolOutcome:
         """:meth:`execute` without the failure ladder: what the tool raised propagates,
-        so a host prefetching a read can tell a failed tool from a result the tool wrote
-        (a not-found line, a held call). The ``status`` line is dropped here, before any
-        argument is validated or any handler runs; a tool the deployment's config leaves
-        out of the tool list is unknown here too, whichever path calls it."""
+        so a caller can tell a failed tool from a result the tool wrote (a not-found
+        line, a held call). The ``status`` line is dropped here, before any argument is
+        validated or any handler runs; a tool the deployment's config leaves out of the
+        tool list is unknown here too, whichever path calls it."""
         tool_input, _status = self.split_status(name, tool_input)
         if name in self._absent:
             return ToolOutcome.error(self.absent_text.format(name=name))
@@ -254,12 +327,21 @@ class BaseToolExecutor:
     async def _present(
         self, spec: PresentationComponent, tool_input: dict[str, Any]
     ) -> ToolOutcome:
+        payload = parse_argument(spec.payload_model, tool_input)
         context = EnrichmentContext(
             backend=self._backend, config=self._config, session=self._session, state=self._state
         )
-        return await run_presentation(spec, tool_input, context, self.displayed_text)
+        outcome = await run_presentation(spec, payload, context, self.displayed_text)
+        if outcome.is_error:
+            # May be a backend's text arriving outside the fence: sanitized and capped.
+            return ToolOutcome.error(self._sanitize(outcome.result_text, 1000))
+        return outcome
 
     async def _save_memory(self, tool_input: dict[str, Any]) -> ToolOutcome:
+        # The one memory argument with a closed set of values; key and value are free
+        # text that the fence and the write filter limit.
+        if tool_input.get("category"):
+            _checked(_MEMORY_CATEGORY, tool_input["category"], "category")
         return await self._memory.save(self.memory_subject, self._session.session_id, tool_input)
 
     async def _recall_memories(self, tool_input: dict[str, Any]) -> ToolOutcome:

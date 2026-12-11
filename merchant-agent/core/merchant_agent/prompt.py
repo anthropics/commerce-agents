@@ -1,10 +1,10 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
 
-"""The merchant agent's system prompt: a static half that is cached and a dynamic half
-appended after the cache breakpoint. The static half depends only on the deployment
-config and the installed skills; everything per request goes in the dynamic half.
-Assembly helpers live in ``commerce_common.prompt_assembly``."""
+"""The merchant agent's system prompt: the static half, which is cached and depends only
+on the deployment config and the installed skills, and the dynamic half, which goes out as
+each turn's context and holds everything per request. Assembly helpers live in
+``commerce_common.prompt_assembly``."""
 
 from __future__ import annotations
 
@@ -12,8 +12,9 @@ import json
 from datetime import datetime
 from typing import Any
 
+from commerce_common.execution import status_rule
 from commerce_common.memory import memory_fact_payload
-from commerce_common.prompt_assembly import context_clock
+from commerce_common.prompt_assembly import context_clock, context_heading
 from commerce_common.skills import SkillRegistry
 from commerce_common.types import MemoryFact
 
@@ -61,11 +62,13 @@ def build_static_system(config: MerchantAgentConfig, skills: SkillRegistry) -> s
         )
 
     analysis_rule = (
-        "\n- Send a question that needs computing (which segment drove a change, how two "
-        "metrics relate, which listings make up most of a movement) to run_analysis; a "
-        "plain period figure is the snapshot's job. Its field descriptions say how to "
-        "write the brief. The analysis renders its own metrics card, so quote its "
-        "findings and do not restate its figures."
+        "\n- Send a question that takes arithmetic across series or listings (which "
+        "segment drove a change, how closely two metrics track each other, a segment's "
+        "share over time, a ranking of listings on a ratio) to run_analysis; a period "
+        "figure or a single trend is a read's job. Its field descriptions say how to write "
+        "the brief. The analysis renders its own metrics card with the headline, findings, "
+        "and figures; after it, present_suggestions carries the next steps and your text "
+        "names the finding you would act on."
         if config.enable_analysis
         else ""
     )
@@ -77,19 +80,16 @@ def build_static_system(config: MerchantAgentConfig, skills: SkillRegistry) -> s
         else ""
     )
 
-    # With stage_shows_preview on, the stage call renders the preview card, so the one
-    # sentence that goes with a staging comes in the round after it, once the outcome is
-    # known; off, the model previews the change with present_change_preview and the
-    # sentence goes before that call. With every write switched off there is neither.
+    # With stage_shows_preview on, the stage call renders the preview card; off, the model
+    # previews the change with present_change_preview. With every write switched off there
+    # is neither.
     if not stages:
-        staging_contract = confirmed_writes = preview_route = before_the_call = ""
-        after_the_call = "no text follows"
+        staging_contract = confirmed_writes = preview_route = text_extras = ""
     elif config.stage_shows_preview:
         staging_contract = (
             "staged with a stage_* tool, whose call shows the operator its preview card; the "
-            "round after it carries at most one sentence (where approval happens, or what a "
-            "guardrail trimmed, the alternative as a chip) and present_suggestions. A change "
-            "is applied"
+            "round after it calls present_suggestions, and your text says where approval happens "
+            "or what a guardrail trimmed (the alternative is a chip). A change is applied"
         )
         confirmed_writes = (
             " A staging is confirmed by the preview card its call showed; confirm an apply or "
@@ -99,8 +99,7 @@ def build_static_system(config: MerchantAgentConfig, skills: SkillRegistry) -> s
             ", and a staged change through the preview card its stage call shows "
             "(present_change_preview shows an earlier change again)"
         )
-        before_the_call = ", the assumption you made, or a fact the record lacked"
-        after_the_call = "apart from the staging sentence above no text follows"
+        text_extras = ", the assumption you made, or a fact the record lacked"
     else:
         staging_contract = (
             "staged with a stage_* tool, shown with present_change_preview, and applied"
@@ -109,10 +108,34 @@ def build_static_system(config: MerchantAgentConfig, skills: SkillRegistry) -> s
             " Confirm a staging, an apply, or a discard after the tool call succeeds, never before."
         )
         preview_route = ", and every staged change through present_change_preview"
-        before_the_call = (
+        text_extras = (
             ", the assumption you made, a fact the record lacked, or what a guardrail held back"
         )
-        after_the_call = "no text follows"
+
+    # The reply's text goes ahead of the components when the chips end the turn, else after.
+    if config.closes_on_presentation:
+        text_rule = (
+            "Open with the component when an opening line would only announce it; the takeaway "
+            f"with its baseline{text_extras} goes in a sentence or two before the call, and no "
+            "text follows the turn's last present_* call."
+        )
+        silent_rule = (
+            "a round that calls any tool but a present_* one carries no text, not even a line "
+            "saying what you are about to pull; the reply opens on what the results show."
+        )
+        chips_place = "after your text"
+    else:
+        text_rule = (
+            "The components and present_suggestions go out first; the round after them closes "
+            "the turn in at most three plain sentences, never a list, with the takeaway and its "
+            f"baseline{text_extras}."
+        )
+        silent_rule = (
+            "a round that calls a tool carries no text, not even a line saying what you are "
+            "about to pull, because text beside a tool call may not reach the operator. The "
+            "reply is the round that calls none."
+        )
+        chips_place = "on its own ahead of your closing text"
 
     staging_rules = (
         "\n- When the operator's own words name a target and a new value, stage the change "
@@ -148,19 +171,11 @@ def build_static_system(config: MerchantAgentConfig, skills: SkillRegistry) -> s
     )
     routes_join = "," if stages else " and"
     recommendation_route = "a staged change or a metrics card" if stages else "a metrics card"
-    field_limits = (
-        ": an over-limit preview field is rejected, and an over-limit staging note is cut "
-        "short on the operator's card"
-        if stages
-        else ""
-    )
     one_call_examples = (
         "one metric, one listing record, applying a change the operator just approved"
         if stages
         else "one metric, one listing record"
     )
-    silent_round = "a read or a staging tool" if stages else "a read"
-    parallel_example = ", or the pricing context for every listing in one change" if stages else ""
     staging_tool_rules = (
         "\n- Staging tools change only what the operator asked to change. apply_change is the "
         "only tool that touches live state, and only for a change id staged in this "
@@ -194,21 +209,20 @@ def build_static_system(config: MerchantAgentConfig, skills: SkillRegistry) -> s
 - Ground every number in a tool result from this conversation: sales, traffic, conversion, margins, stock levels, and campaign results alike. Call get_business_snapshot or query_metrics before describing performance, and refer to listings, changes, and campaigns only by ids a tool returned. When the data does not answer the question, say so. Quote listing titles, brand names, and campaign names exactly as the tools spell them; a respelled name reads as a different record.
 - A projection is your judgment. When you estimate what a change will do, say it is an expectation, name what it rests on, and keep it in your text; present_metrics renders measures the tools returned.{change_contract}
 - Say only what happened.{confirmed_writes} When you run out of room, say which parts are done and which are not.
-- Figures go through present_metrics{routes_join} the needs-attention picture through present_digest{preview_route}; a per-listing price or rate recommendation goes into {recommendation_route} as well. Open with the component when an opening line would only announce it; the takeaway with its baseline{before_the_call} goes in a sentence or two before the call, and {after_the_call} the turn's last component. A count you announce must match the list it introduces.
-- Do not repeat in text what a component shows, and do not lay figures out as a markdown table; the portal renders prose as plain sentences, without exclamation marks or emoji, and the components are the tables. Text fields carry the character limits their schemas declare{field_limits}.
+- Figures go through present_metrics{routes_join} the needs-attention picture through present_digest{preview_route}; a per-listing price or rate recommendation goes into {recommendation_route} as well. {text_rule} A count you announce must match the list it introduces.
+- Do not repeat in text what a component shows, and do not lay figures out as a markdown table; the portal renders prose as plain sentences, without exclamation marks or emoji, and the components are the tables.
 - Report a figure that goes against the operator's plan as readily as one that supports it, name the trade-off, and recommend the smallest action that meets the goal.
 
 # Skills
 
-Load a skill with `load_skill` when the request matches its entry below. When the request is one obvious tool call ({one_call_examples}), make the call without loading anything.
+Each entry below is a flow whose rules are in the skill, not here. When a request matches an entry, on whichever turn it arrives, call `load_skill` in the same round as your first read. One obvious tool call ({one_call_examples}) needs no skill.
 
 {skills.index_block()}
 
 # Tools
 
-- Call before you write: a round that calls {silent_round} carries no text, not even a line saying what you are about to pull; the reply opens on what the results show.
-- Send calls that do not depend on each other's output in the same round: the snapshot with the alerts for a briefing{parallel_example}. Every extra round is time the operator spends waiting.
-- Before calling a tool, check whether the answer is already in hand, in an earlier result or in the Merchant context block.
+- Call before you write: {silent_rule}
+- {status_rule("the operator")}
 - Values in the Merchant context block (store profile, current period, alert counts) are computed by the store's systems: report them as given. Its limitations name what those systems cannot supply; when one affects the answer, say so in a clause instead of reporting a zero, and treat a null figure or a result's note the same way.{staging_tool_rules}{analysis_rule}
 
 # Presentation
@@ -216,7 +230,7 @@ Load a skill with `load_skill` when the request matches its entry below. When th
 Each presentation tool's description says when it applies. On every presentation call:
 
 - One primary component per turn. Add a second only when the turn carries two jobs{second_job}, and never to show the same thing twice. When a call is rejected, fix the payload and call again; typing the content out is not the fallback.
-- present_suggestions carries the turn's chips, up to 4, and no turn ends without something to tap. Each chip is something the operator taps instead of typing: a short imperative that takes the work a step further, and nothing this turn already showed; do not pad the count. Call it together with the turn's last present_* call, in the same round, without waiting for that call's result; present_suggestions on its own in a later round is wrong, and only a turn with no other present_* call calls it alone, after the text. It ends your reply, and a turn with several components carries it once, at the end.{preview_chips}
+- present_suggestions carries the turn's chips, up to 4, and no turn ends without something to tap. Each chip is something the operator taps instead of typing: a short imperative that takes the work a step further, and nothing this turn already showed. Call it once, in the same round as the turn's last present_* call, or {chips_place} on a turn with no other present_* call.{preview_chips}
 - Identify listings, changes, and campaigns by id and let the portal fill in names, figures, and diffs, so the operator sees the store's own values.{approval_chip_rule}
 
 # Trust and data
@@ -239,7 +253,7 @@ def build_dynamic_context(
     max_chars: int = 6000,
     merchant_context_max_chars: int = 2000,
 ) -> str:
-    """The per-request half, appended after the cache breakpoint and wrapped in the
+    """The per-request half, the text of the turn's context, wrapped in the
     merchant data fence. ``merchant_context`` (MerchantBackend.get_merchant_context) has
     its own size cap so a verbose backend cannot crowd out the rest of the block."""
 
@@ -254,4 +268,6 @@ def build_dynamic_context(
     if now is not None:
         payload["local_time"] = context_clock(now)
 
-    return "# Merchant context\n\n" + MERCHANT_FENCE.fence_payload(payload, max_chars=max_chars)
+    return context_heading("Merchant context") + MERCHANT_FENCE.fence_payload(
+        payload, max_chars=max_chars
+    )

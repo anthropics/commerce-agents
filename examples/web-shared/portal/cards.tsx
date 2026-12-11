@@ -5,7 +5,7 @@
 
 /** The frame the merchant presentation cards share; each vertical fills in its own rows. */
 
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { type FieldKinds, formatDate, formatFieldValue, formatMoney, humanizeField } from "../format";
 import { Icon, type IconName } from "../icons";
 import { AskButton, Button, KindIcon, Pill, type Tone } from "../ui";
@@ -33,6 +33,9 @@ export function GenCardHeader({ title, aside, meta }: { title: ReactNode; aside?
 
 // --- Digest rows ---
 
+/** One digest entry. The headline and the why show on two lines each; a longer entry is
+    cut with an ellipsis, carries its full text as the hover title, and a More / Less
+    button opens it in place, so the card stays compact however much the model wrote. */
 export function DigestRow({
   icon,
   tone,
@@ -48,15 +51,55 @@ export function DigestRow({
   context?: ReactNode;
   action?: { label: string; onClick: () => void } | null;
 }) {
+  const [open, setOpen] = useState(false);
+  const [clipped, setClipped] = useState(false);
+  const textRef = useRef<HTMLDivElement>(null);
+  const textId = useId();
+  useLayoutEffect(() => {
+    const el = textRef.current;
+    if (!el) return;
+    // Measured while clamped, and again when the column width changes: any line the clamp
+    // hid makes a child scroll taller than it shows.
+    const measure = () => {
+      if (!open) setClipped(Array.from(el.children).some((c) => c.scrollHeight > c.clientHeight + 1));
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [headline, why, open]);
+  const full = [headline, why].filter((t): t is string => typeof t === "string").join(". ");
+  const expandable = clipped || open;
   return (
     <li className="flex gap-2.5 px-2 py-2">
       <KindIcon icon={icon} tone={tone} size={30} />
       <div className="min-w-0 flex-1">
-        <div className="text-[13px] font-medium leading-snug text-(--ink)">{headline}</div>
-        {why ? <div className="mt-0.5 text-[12px] leading-snug text-(--ink-soft)">{why}</div> : null}
-        {context || action ? (
+        <div
+          ref={textRef}
+          id={textId}
+          title={!open && clipped && full ? full : undefined}
+          onClick={expandable ? () => setOpen((v) => !v) : undefined}
+          className={expandable ? "cursor-pointer" : undefined}
+        >
+          <div className={`text-[13px] font-medium leading-snug text-(--ink) ${open ? "" : "line-clamp-2"}`}>{headline}</div>
+          {why ? (
+            <div className={`mt-0.5 text-[12px] leading-snug text-(--ink-soft) ${open ? "" : "line-clamp-2"}`}>{why}</div>
+          ) : null}
+        </div>
+        {context || action || expandable ? (
           <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] tabular-nums text-(--ink-soft)">
             {context}
+            {expandable ? (
+              <button
+                type="button"
+                aria-expanded={open}
+                aria-controls={textId}
+                onClick={() => setOpen((v) => !v)}
+                className="text-(--ink-soft) underline decoration-dotted underline-offset-2 hover:text-(--ink)"
+              >
+                {open ? "Less" : "More"}
+              </button>
+            ) : null}
             {action ? <AskButton label={action.label} onClick={action.onClick} /> : null}
           </div>
         ) : null}
@@ -114,9 +157,13 @@ export function useChangeActions<T extends ChangeLike>(
     if (!onAct || busy) return;
     setBusy(action);
     setError(null);
-    const updated = await onAct(change.change_id, action);
-    if (updated) setChange(updated);
-    else setError("That action did not go through. Check the API and try again.");
+    try {
+      const updated = await onAct(change.change_id, action);
+      if (updated) setChange(updated);
+      else setError("That action did not go through. Check the API and try again.");
+    } catch (refused) {
+      setError((refused as Error).message);
+    }
     setBusy(null);
   };
 

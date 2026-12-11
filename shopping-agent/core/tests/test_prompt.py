@@ -83,6 +83,12 @@ def test_dynamic_context_oversize_account_collapses_to_note():
     assert "xxxx" not in block
 
 
-def test_static_system_states_account_trust_rule(config, skills):
-    text = build_static_system(config, skills)
-    assert "computed by the store's systems" in text
+def test_domain_rules_render_as_bullets_and_replace_the_default_ones(config, skills):
+    baseline = build_static_system(config.model_copy(update={"domain_rules": ()}), skills)
+    default = build_static_system(config, skills)
+    assert config.domain_rules and all(f"\n- {rule}" in default for rule in config.domain_rules)
+    rules = ("Name only neighborhoods and landmarks.", "Report account values as given.")
+    text = build_static_system(config.model_copy(update={"domain_rules": rules}), skills)
+    for rule in rules:
+        assert f"\n- {rule}" in text and rule not in baseline
+    assert text.replace(f"\n- {rules[0]}\n- {rules[1]}", "") == baseline

@@ -4,7 +4,9 @@
 """Grounding rules: a rule reads the user's message and names one read tool the turn
 must start with, so an answer of that shape begins from a tool result. Each role lists
 its rules in precedence order; the runtimes force the first rule that fires, and hosts
-without tool choice prefetch it. The lexicons are config; this module only matches.
+without tool choice prefetch it, once per input the rule returns. No rule fires for an
+``append_only_history`` model, which refuses a forced call. The lexicons are config; this
+module only matches.
 """
 
 from __future__ import annotations
@@ -46,37 +48,68 @@ def matches_terms_and_cues(
     return numeric_literals and bool(_MONEY_LITERAL.search(text) or _PERCENT_LITERAL.search(text))
 
 
-def find_token(text: str, patterns: Sequence[str]) -> str | None:
-    """The longest match of any pattern in the text (case-insensitive), or None."""
-    token: str | None = None
-    for pattern in patterns if text else ():
-        match = re.search(pattern, text, re.IGNORECASE)
-        if match is not None and (token is None or len(match.group(0)) > len(token)):
-            token = match.group(0)
-    return token
+def find_tokens(text: str, patterns: Sequence[str]) -> list[str]:
+    """Every match of any pattern in the text, in position order, case-insensitive. A
+    match that overlaps a longer one is dropped (a full id beats the sub-id a shorter
+    pattern finds inside it), as is a later match that differs from an earlier one only
+    in letter case."""
+    spans = [
+        match.span()
+        for pattern in (patterns if text else ())
+        for match in re.finditer(pattern, text, re.IGNORECASE)
+    ]
+    # One pass in position order: a span that overlaps the last kept span replaces it
+    # when longer and is dropped when not, so kept spans stay disjoint and sorted.
+    kept: list[tuple[int, int]] = []
+    for start, end in sorted(spans, key=lambda span: (span[0], span[0] - span[1])):
+        while kept and start < kept[-1][1] and end - start > kept[-1][1] - kept[-1][0]:
+            kept.pop()
+        if not kept or start >= kept[-1][1]:
+            kept.append((start, end))
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for start, end in kept:
+        token = text[start:end]
+        if token.upper() not in seen:
+            seen.add(token.upper())
+            tokens.append(token)
+    return tokens
 
 
-FiresFn = Callable[[Any, str, Any], "dict[str, Any] | None"]
+ToolInput = dict[str, Any]
+FiresFn = Callable[[Any, str, Any], "ToolInput | list[ToolInput] | None"]
 
 
 @dataclass(frozen=True)
 class GroundingRule:
     """``fires(config, text, state)`` returns the input for ``tool`` when the rule
-    applies, else None. ``prefetch_intro`` renders the line a prefetching host puts
-    above the tool result; a rule without one is honored only where the runtime can
-    force the tool, because its input is the model's to write."""
+    applies, or a list of inputs when the message calls for one read each, else None.
+    ``prefetch_intro`` renders the line a prefetching host puts above each tool
+    result; a rule without one is honored only where the runtime can force the tool,
+    because its input is the model's to write."""
 
     name: str
     tool: str
     fires: FiresFn
-    prefetch_intro: Callable[[dict[str, Any]], str] | None = None
+    prefetch_intro: Callable[[ToolInput], str] | None = None
+
+    def inputs(self, config: Any, text: str, state: Any) -> list[ToolInput]:
+        """The inputs the rule fires with, one tool call each; empty when it does not fire."""
+        if getattr(config, "append_only_history", False):
+            return []
+        fired = self.fires(config, text, state)
+        if fired is None:
+            return []
+        return [fired] if isinstance(fired, dict) else list(fired)
 
 
 def first_forced_tool(
     rules: Sequence[GroundingRule], config: Any, text: str, state: Any
 ) -> str | None:
-    """The tool the turn's first iteration is pinned to, by rule precedence."""
+    """The tool the turn's first iteration is pinned to, by rule precedence. Forcing
+    names the tool only; with several inputs the model makes the one forced call and
+    takes the other ids from the message."""
     for rule in rules:
-        if rule.fires(config, text, state) is not None:
+        if rule.inputs(config, text, state):
             return rule.tool
     return None

@@ -35,6 +35,7 @@ from demo_common.storefront_fixtures import (
     rank_products,
     search_help,
     summary_of,
+    unavailable_detail,
     within_price_and_rating,
 )
 from shopping_agent import (
@@ -47,6 +48,7 @@ from shopping_agent import (
     SearchFilters,
     ShoppingSessionContext,
     StorefrontBackend,
+    Unavailable,
     UserPreferences,
 )
 
@@ -316,7 +318,22 @@ class MockTravel(StorefrontBackend):
     async def add_to_cart(
         self, session: ShoppingSessionContext, product_id: str, quantity: int
     ) -> Cart:
-        product = self.products[product_id]
+        product = self.product(product_id)
+        if product is None or product.has_options:
+            raise KeyError(product_id)
+        if not product.in_stock:
+            # Sold out for its dates or paused by the supplier; stays have availability,
+            # not stock.
+            family = self.product(product.variant_of) if product.variant_of else None
+            raise Unavailable(
+                unavailable_detail(
+                    product,
+                    family,
+                    state="has no availability",
+                    alternatives="available options",
+                    no_alternatives="no other option",
+                )
+            )
         existing = self._carts.lines(session.session_id).get(product_id)
         plan = self._trip_plans.get(session.session_id)
         # A first, unit-quantity add of a nightly-rated stay books the planned nights;

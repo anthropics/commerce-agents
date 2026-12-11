@@ -20,9 +20,8 @@ def test_event_constructors_carry_expected_fields():
     assert AgentEvent.text_delta("hi").data == {"text": "hi"}
     err = AgentEvent.error("nope")
     assert err.type == "error"
-    done = AgentEvent.turn_complete("end_turn", {"input_tokens": 10, "output_tokens": 2}, 480, 0)
+    done = AgentEvent.turn_complete("end_turn", {"input_tokens": 10, "output_tokens": 2}, 480)
     assert done.data["usage"]["input_tokens"] == 10 and done.data["elapsed_ms"] == 480
-    assert done.data["results_cleared"] == 0
 
 
 # -- progress events -------------------------------------------------------------------

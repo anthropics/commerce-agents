@@ -173,8 +173,8 @@ def stream_turn(
                 if event.type == "turn_complete" and event.data.get("results_cleared"):
                     record.stored_messages = 0  # earlier messages changed: rewrite the transcript
                 yield to_sse(event)
-        except anthropic.AuthenticationError:
-            logger.exception("chat turn failed: API authentication")
+        except anthropic.AuthenticationError as error:
+            logger.warning("chat turn failed: the API rejected the credential (%s)", error)
             yield to_sse(
                 AgentEvent.error(
                     f"Anthropic API authentication failed (401). Check ANTHROPIC_API_KEY in "
@@ -184,9 +184,15 @@ def stream_turn(
                 )
             )
         except Exception as error:  # the client gets a safe event, the log gets the rest
-            logger.exception("chat turn failed")
             described = str(error).lower()
             if any(word in described for word in ("authentication", "credential", "api_key")):
+                # The SDK's own missing-key error needs no traceback; any other keeps it.
+                missing_key = "could not resolve authentication method" in described
+                logger.warning(
+                    "chat turn failed: Anthropic credentials are not configured (%s)",
+                    error,
+                    exc_info=None if missing_key else error,
+                )
                 yield to_sse(
                     AgentEvent.error(
                         "No Anthropic API credentials are configured, so chat can't run. Set "
@@ -195,19 +201,25 @@ def stream_turn(
                     )
                 )
             else:
+                logger.exception("chat turn failed")
                 yield to_sse(
                     AgentEvent.error("Something went wrong on our side. Please try again.")
                 )
         else:
-            spawn_background(agent.update_memory(record.messages, session))
+            # A session reset while the turn streamed, with its memory perhaps, saves no facts.
+            if sessions.read_state(record.session_id) is not None:
+                spawn_background(agent.update_memory(record.messages, session))
 
     def write_back() -> None:
         try:
             sessions.save(record)
         except SessionConflictError:
+            stored = sessions.read_state(record.session_id)
+            if stored is None:
+                return  # the person reset the session while the turn streamed
             # A button's request wrote the session while the turn streamed. The turn is the
             # larger write, so it goes in over that version; the note the button queued is lost.
-            record.version = (sessions.read_state(record.session_id) or (0, {}))[0]
+            record.version = stored[0]
             logger.warning(
                 "session %s: a write raced the turn; the turn wins", session_tag(record.session_id)
             )

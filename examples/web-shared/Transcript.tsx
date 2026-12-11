@@ -21,7 +21,7 @@ export interface TranscriptProps {
   gap?: string;
 }
 
-/** What shows under a reply while it is being made: the current step, or a shimmer before the first word. */
+/** What shows under a reply while it is being made: the current step, or a shimmer until its text starts. */
 export function ActivityLine({ item }: { item: AssistantChatItem }) {
   if (item.activity) {
     return (
@@ -31,7 +31,16 @@ export function ActivityLine({ item }: { item: AssistantChatItem }) {
       </div>
     );
   }
-  if (item.segments.length) return null;
+  const last = item.segments[item.segments.length - 1];
+  if (last?.type === "text" || last?.type === "error") return null;
+  if (last) {
+    // The cards are out and the reply's text is still to come.
+    return (
+      <div role="status" aria-label="Working">
+        <div className="ac-skeleton h-4 w-2/5 rounded" />
+      </div>
+    );
+  }
   return (
     <div role="status" aria-label="Working" className="flex flex-col gap-2">
       <div className="ac-skeleton h-4 w-3/5 rounded" />
@@ -69,7 +78,10 @@ export function Transcript({
                 wide?.has(segment.block.component) ? "min-[1500px]:-mx-14" : ""
               }`}
             >
-              {renderBlock(segment, item)}
+              {/* The session keeps what a card shows once the turn ends, so its buttons wait until then. */}
+              <fieldset disabled={item.pending} className="m-0 min-w-0 border-0 p-0">
+                {renderBlock(segment, item)}
+              </fieldset>
             </div>
           );
         })}

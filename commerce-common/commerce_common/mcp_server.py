@@ -71,8 +71,9 @@ def registrar(
     description (or the documented hosted-path override) and the registry's input schema,
     so ``list_tools`` publishes the same contract the other two paths send. A tool the
     deployment's config switches off is absent from ``contracts`` and is left unregistered.
-    The handler's signature still parses the arguments at call time; the ``status``
-    property is dropped because nothing on the hosted path shows the line."""
+    Handlers take structured and numeric arguments loosely typed so the executor
+    validates them and answers a malformed one in its own words; the ``status`` property
+    is dropped because nothing on the hosted path shows the line."""
 
     def register(name: str) -> Callable[[Any], Any]:
         if name not in contracts:

@@ -7,7 +7,7 @@ are the repo's; your commerce data stays behind an MCP server you host. The agen
 what that server returns per call and nothing else.
 
 ```
-your app  ──user.message──►  hosted agent (agent.yaml: model, system.md, skills)
+your app  ──user.message──►  hosted agent (agent.yaml: model and effort, system.md, skills)
           ◄──agent.message, agent.custom_tool_use──┘        │ MCP over HTTPS, credential from a vault
                                                             ▼
                                    your infrastructure: storefront-mcp-server -> StorefrontBackend
@@ -56,13 +56,10 @@ Then post `user.message` events to the session and read its event stream.
   `shopping_agent/tools/presentation.py`, fill in titles, prices, and order data by id from
   your own systems (`shopping_agent/enrichment.py` is the reference join), render it, and
   reply with a `user.custom_tool_result`. Every call, `present_suggestions` included, needs
-  a reply or the session waits; here the model writes a closing line after the chips'
-  result.
+  a reply or the session waits. The reply's text arrives as the `agent.message` after the
+  chips' result.
 - `session.status_idle` with `stop_reason: requires_action`: a write is waiting for
   confirmation; show your UI and reply with a `user.tool_confirmation`.
-
-The grounding rules in `shopping_agent/grounding.py` do not run on this path, because the
-platform owns tool choice; the prompt rules cover those turns.
 
 ## Tool permissions
 

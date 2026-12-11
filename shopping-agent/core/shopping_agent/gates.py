@@ -3,14 +3,16 @@
 
 """The cart gates. A cart write accepts only product ids that catalog or order tools
 returned this session (or lines already in the cart), holds an add of a product that
-still has options to choose and points at its variants, caps the resulting line
-quantity at the config's limit, and reports any cap it applied; writes for one session
-are serialized because a turn's tool calls run concurrently.
+still has options to choose and points at its variants, refuses a quantity under one,
+caps the resulting line at the config's limit even when the backend counts the quantity
+its own way (nights, seats), and confirms from the line the backend wrote; writes for one
+session are serialized because a turn's tool calls run concurrently.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import weakref
 from collections.abc import Sequence
 
@@ -20,7 +22,16 @@ from .backend import StorefrontBackend
 from .config import ShoppingAgentConfig
 from .fencing import STOREFRONT_FENCE
 from .serialization import cart_payload, cart_summary
-from .types import Cart, Order, Product, ShoppingSessionContext, ShoppingSessionState
+from .types import (
+    Cart,
+    CartItem,
+    Order,
+    Product,
+    ShoppingSessionContext,
+    ShoppingSessionState,
+)
+
+logger = logging.getLogger(__name__)
 
 PROVENANCE_GATE = "provenance"
 OPTIONS_GATE = "options"
@@ -67,10 +78,14 @@ def check_options(state: ShoppingSessionState, product_id: str) -> ToolOutcome |
 
 
 def remember_order_items(state: ShoppingSessionState, orders: Sequence[Order]) -> None:
-    """Items on the customer's own orders count as provenance, so a reorder needs no search."""
+    """Items on the customer's own orders count as provenance, so a reorder needs no
+    search. An order line is a snapshot at purchase time (its price then, no image or
+    stock): it registers an id the session has not seen and renews one it has, but never
+    replaces the catalog record already held, which is what cards render from."""
     state.remember_products(
         [
-            Product(
+            state.seen_products.get(item.product_id)
+            or Product(
                 product_id=item.product_id,
                 title=item.title,
                 price=item.price,
@@ -96,7 +111,47 @@ def _cart_lock(session: ShoppingSessionContext) -> asyncio.Lock:
 
 
 def _written(text: str, cart: Cart) -> ToolOutcome:
-    return ToolOutcome(text, [AgentEvent.cart_update(cart_payload(cart))])
+    return ToolOutcome(
+        f"{text} Cart now has {cart_summary(cart)}.", [AgentEvent.cart_update(cart_payload(cart))]
+    )
+
+
+def _line(cart: Cart, product_id: str) -> CartItem | None:
+    return next((item for item in cart.items if item.product_id == product_id), None)
+
+
+def _check_floor(quantity: int) -> ToolOutcome | None:
+    return ToolOutcome.error("A cart line holds at least one unit.") if quantity < 1 else None
+
+
+def _capped(held_back: bool, line: CartItem | None, max_quantity: int) -> str:
+    """The clause naming the cap, when the cap is what set the line."""
+    if not held_back or (line is not None and line.quantity != max_quantity):
+        return ""
+    return f" (capped at the per-item limit of {max_quantity})"
+
+
+async def _line_within_cap(
+    backend: StorefrontBackend,
+    session: ShoppingSessionContext,
+    cart: Cart,
+    product_id: str,
+    max_quantity: int,
+) -> tuple[Cart, CartItem | None, bool]:
+    """The line the backend wrote for ``product_id``, set back to ``max_quantity`` when
+    the backend's own reading of the quantity (nights, seats) took it past the cap; the
+    flag says the gate set it back and the backend kept to that. The first write stands
+    when the backend refuses the second, so the line comes back as written."""
+    line = _line(cart, product_id)
+    if line is None or line.quantity <= max_quantity:
+        return cart, line, False
+    try:
+        cart = await backend.update_cart_item(session, product_id, max_quantity)
+    except Exception:
+        logger.warning("the cart line for %s stays past the cap", product_id, exc_info=True)
+        return cart, line, False
+    line = _line(cart, product_id)
+    return cart, line, line is not None and line.quantity <= max_quantity
 
 
 async def gated_add_to_cart(
@@ -108,25 +163,35 @@ async def gated_add_to_cart(
     product_id: str,
     quantity: int,
 ) -> ToolOutcome:
-    if held := check_provenance(state, product_id) or check_options(state, product_id):
+    if held := (
+        _check_floor(quantity)
+        or check_provenance(state, product_id)
+        or check_options(state, product_id)
+    ):
         return held
-    requested = max(1, quantity)
     max_quantity = config.max_quantity_per_item
     async with _cart_lock(session):
         current = await backend.get_cart(session)
-        existing = next((i for i in current.items if i.product_id == product_id), None)
+        existing = _line(current, product_id)
         if existing is None and len(current.items) >= config.max_cart_lines:
             return ToolOutcome.error("The cart is full.")
-        allowed = min(requested, max(0, max_quantity - (existing.quantity if existing else 0)))
+        before = existing.quantity if existing else 0
+        allowed = min(quantity, max(0, max_quantity - before))
         if allowed <= 0:
             return ToolOutcome.error(
                 f"This item is already at the per-item limit of {max_quantity}."
             )
         cart = await backend.add_to_cart(session, product_id, allowed)
+        cart, line, set_back = await _line_within_cap(
+            backend, session, cart, product_id, max_quantity
+        )
+    capped = _capped(allowed < quantity or set_back, line, max_quantity)
     # The confirmation names the id only: titles are catalog text and stay inside fences.
-    capped = f" (capped at the per-item limit of {max_quantity})" if allowed < requested else ""
+    # It quotes the line the backend wrote, which may count the add its own way.
+    if line is None or line.quantity == before + allowed:
+        return _written(f"Added {product_id} x{allowed}{capped}.", cart)
     return _written(
-        f"Added {product_id} x{allowed}{capped}. Cart now has {cart_summary(cart)}.", cart
+        f"Added {product_id}; the store set its cart line to {line.quantity}{capped}.", cart
     )
 
 
@@ -139,18 +204,23 @@ async def gated_update_cart_item(
     product_id: str,
     quantity: int,
 ) -> ToolOutcome:
-    requested = max(1, quantity)
-    applied = min(requested, config.max_quantity_per_item)
+    if refused := _check_floor(quantity):
+        return refused
+    max_quantity = config.max_quantity_per_item
+    applied = min(quantity, max_quantity)
     async with _cart_lock(session):
         if held := await _check_provenance_or_cart(backend, session, state, product_id):
             return held
         cart = await backend.update_cart_item(session, product_id, applied)
-    capped = (
-        f" (capped at the per-item limit of {config.max_quantity_per_item})"
-        if applied < requested
-        else ""
-    )
-    return _written(f"Updated quantity{capped}. Cart now has {cart_summary(cart)}.", cart)
+        cart, line, set_back = await _line_within_cap(
+            backend, session, cart, product_id, max_quantity
+        )
+    if line is None:
+        return ToolOutcome.error(f"{product_id} is not in the cart; there is no line to update.")
+    capped = _capped(applied < quantity or set_back, line, max_quantity)
+    if line.quantity == applied:
+        return _written(f"Quantity set to {applied}{capped}.", cart)
+    return _written(f"The store set the cart line to {line.quantity}, not {applied}{capped}.", cart)
 
 
 async def gated_remove_from_cart(
@@ -164,7 +234,7 @@ async def gated_remove_from_cart(
         if held := await _check_provenance_or_cart(backend, session, state, product_id):
             return held
         cart = await backend.remove_from_cart(session, product_id)
-    return _written(f"Removed. Cart now has {cart_summary(cart)}.", cart)
+    return _written("Removed.", cart)
 
 
 async def _check_provenance_or_cart(

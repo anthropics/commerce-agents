@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Presentation tools: the component spec the built-ins and deployment extensions share,
-and the one runner that validates a call, enriches it, and produces its ``ui`` event.
-The model selects and annotates; every fact on the component is joined server-side.
+and the one runner that enriches a validated call and produces its ``ui`` event. The
+model selects and annotates; every fact on the component is joined server-side.
 """
 
 from __future__ import annotations
@@ -12,7 +12,8 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic_core import PydanticCustomError
 
 from .fencing import sanitize_suggestion_chips
 from .streaming import AgentEvent, ToolOutcome
@@ -49,16 +50,14 @@ class PresentSuggestionsPayload(PresentationPayload):
     @field_validator("suggestions", mode="after")
     @classmethod
     def _sanitize_suggestions(cls, chips: list[str]) -> list[str]:
-        return sanitize_suggestion_chips(chips)
-
-    @model_validator(mode="after")
-    def _require_a_visible_chip(self) -> PresentSuggestionsPayload:
-        if not self.suggestions:
-            raise ValueError(
-                "every suggestion was empty after sanitization — send 1-4 short, "
-                "plain-text suggestions."
+        visible = sanitize_suggestion_chips(chips)
+        if not visible:
+            raise PydanticCustomError(
+                "no_visible_suggestion",
+                "every suggestion was empty after sanitization; send 1-4 short, plain-text "
+                "suggestions",
             )
-        return self
+        return visible
 
 
 @dataclass(frozen=True)
@@ -83,8 +82,9 @@ PartialEnrichFn = Callable[[dict[str, Any], Any], "dict[str, Any] | None"]
 @dataclass(frozen=True, kw_only=True)
 class PresentationComponent:
     """One presentation tool: the ``component`` the host renders, the ``payload_model``
-    that validates the model's arguments, and the hooks that join server data onto it.
-    Without ``enrich`` the validated payload renders as sent."""
+    the executor validates the model's arguments with (a failure reads like any tool's
+    invalid arguments), and the hooks that join server data onto it. Without ``enrich``
+    the validated payload renders as sent."""
 
     name: str
     component: str
@@ -112,23 +112,18 @@ class PresentationExtension(PresentationComponent):
 
 
 def invalid_payload_prefix(tool_name: str) -> str:
-    """How a payload that failed validation is reported to the model; the validator's
-    message follows it."""
-    return f"Invalid {tool_name} payload:"
+    return f"{tool_name} arguments were invalid"
 
 
 async def run_presentation(
     spec: PresentationComponent,
-    tool_input: dict[str, Any],
+    payload: BaseModel,
     context: EnrichmentContext,
     displayed_text: str,
 ) -> ToolOutcome:
-    """Validate, enrich, and emit one component. The result text is ``displayed_text``
-    plus the hook's notes; the ``ui`` event carries the enriched payload."""
-    try:
-        payload = spec.payload_model.model_validate(tool_input)
-    except ValueError as exc:
-        return ToolOutcome.error(f"{invalid_payload_prefix(spec.name)} {exc}")
+    """Enrich and emit one component from its validated ``payload``. The result text is
+    ``displayed_text`` plus the hook's notes; the ``ui`` event carries the enriched
+    payload."""
     if spec.enrich is None:
         enriched = payload.model_dump(exclude_none=True)
     else:

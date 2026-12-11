@@ -3,16 +3,25 @@
 
 """Where the cache breakpoints go: after the static system text, after the last tool,
 and rolling through the conversation on the newest persisted message; and where the
-per-request context goes: a second system block, behind the static one's marker.
+per-request context (the cart, the page, the clock, the memory facts) goes, which depends
+on the model (``BaseAgentConfig.append_only_history``).
 
-The request's stable prefix is the tool array and the static system text, and the
-rolling marker makes the rounds of a turn cache reads as well. Everything per request —
-the cart, the page, the clock, the memory facts — is the second system block, and it is
-the same bytes from one turn to the next until the state in it changes (a cart write, a
-new page, a saved fact, the next hour): a turn whose state has not moved reads the whole
-conversation from cache, and a turn whose state has moved re-reads it once. The roles
-decide what goes in the block (see the role prompt modules); this module owns where the
-blocks and markers sit, the same on every path.
+For the models that sign their thinking blocks over the conversation before them, it is a
+system-role message appended after the user's message each turn. The system prompt and
+the tool array are then the same bytes on every request of a deployment and nothing
+already sent is edited, which those models require: a system prompt rebuilt per turn would
+invalidate every earlier block. The whole prefix of a turn, earlier context messages
+included, is a cache read on the next. The message stays in the conversation as the state
+that turn ran on; the newest one is current.
+
+For the other models, not all of which take a system-role message, it is a second system
+block behind the static one's marker. It is the same bytes from one turn to the next until
+the state in it changes (a cart write, a new page, a saved fact, the next hour): a turn
+whose state has not moved reads the whole conversation from cache, and a turn whose state
+has moved re-reads it once.
+
+The roles decide what goes in the context (see the role prompt modules); this module owns
+where the blocks, the message, and the markers sit, the same on every path.
 """
 
 from __future__ import annotations
@@ -30,14 +39,35 @@ def context_clock(now: datetime) -> str:
     return now.replace(minute=0, second=0, microsecond=0).isoformat(timespec="minutes")
 
 
-def build_system_blocks(static_text: str, context: str) -> list[dict[str, Any]]:
-    """The system prompt: the static text carrying the cache breakpoint, then the
-    per-request context behind it. Nothing per request goes in the first block; a byte's
-    change there would re-read the tool array and the static text on every call."""
-    return [
-        {"type": "text", "text": static_text, "cache_control": {"type": "ephemeral"}},
-        {"type": "text", "text": context},
+def build_system_blocks(static_text: str, context: str | None = None) -> list[dict[str, Any]]:
+    """The system prompt: the static text, carrying the cache breakpoint, and for a model
+    without ``append_only_history`` the per-request ``context`` as a second block behind
+    it. Nothing per request goes in the first block; a byte's change would re-read the tool
+    array and the static text on every call."""
+    blocks: list[dict[str, Any]] = [
+        {"type": "text", "text": static_text, "cache_control": {"type": "ephemeral"}}
     ]
+    if context is not None:
+        blocks.append({"type": "text", "text": context})
+    return blocks
+
+
+def context_heading(title: str) -> str:
+    """The first lines of a context message: its title (the name the static prompt's
+    rules use for the block) and the sentence that makes the newest one current, since
+    every turn's message stays in the conversation."""
+    return (
+        f"# {title}\n\nAs of this turn. This block replaces every earlier {title} block: what "
+        "only an earlier one lists no longer holds.\n\n"
+    )
+
+
+def context_message(context: str) -> dict[str, Any]:
+    """The turn's per-request context as the system-role message the turn loop appends
+    to the conversation right after the user's newest message, before the first model
+    call. It is persisted with the rest of the turn and never edited or removed, so the
+    next turn's request extends this one's prefix."""
+    return {"role": "system", "content": [{"type": "text", "text": context}]}
 
 
 def with_eager_input(tools: list[dict[str, Any]], names: Collection[str]) -> list[dict[str, Any]]:
@@ -61,21 +91,27 @@ def build_request_messages(
     messages: list[dict[str, Any]],
     *,
     rolling_breakpoint: bool = True,
+    context_messages: bool = True,
 ) -> list[dict[str, Any]]:
     """The outgoing request's messages: a request-shaped copy of ``messages`` with the
     rolling cache breakpoint on the newest persisted content block.
 
-    Within a turn the system blocks are constant, so the marker makes each round's prior
-    rounds — the long tool results especially — a cache read instead of a reprocess. Two
-    cases skip it. A bare first call (one message) would write an entry a one-shot
-    session never reads, and the next call marks a later block whose span carries the
-    first message anyway. And the caller passes ``rolling_breakpoint=False`` on rounds
-    whose ``tool_choice`` is not ``auto``, because ``tool_choice`` keys the messages
-    span: an entry written under a forced round is unreadable by the auto rounds that
-    follow.
+    The marker makes each round's prior rounds (the long tool results especially) and
+    each turn's prior turns a cache read instead of a reprocess. Two cases skip it. A
+    session's first call (no assistant message yet) would write an entry a one-shot
+    session never reads, and the next call marks a later block whose span carries it
+    anyway. And the caller passes ``rolling_breakpoint=False`` on a round whose
+    ``tool_choice`` is not ``auto`` (the capped round, a forced first call), because
+    ``tool_choice`` keys the messages span: an entry written under it is one no ``auto``
+    round reads.
 
-    A turn that closed on a presentation round leaves a tool_result message followed by
-    the next user message; the two go out as one user message, tool_result blocks first.
+    Two shapes are folded for the API. A turn that closed on a presentation round leaves
+    a tool_result message followed by the next user message; the two go out as one user
+    message, tool_result blocks first. And a context message is accepted only ahead of an
+    assistant message or at the end, so one whose turn ended before any reply (a failed
+    call, a decline with no content) is left out once a later user message follows it;
+    nothing the model signed came after it. ``context_messages=False`` leaves them all out:
+    an earlier model may be continuing a conversation an ``append_only_history`` model began.
 
     Applied per call, to the outgoing request only: the returned list shallow-copies the
     touched message and blocks, strips the marker any earlier call placed, and never
@@ -103,14 +139,18 @@ def build_request_messages(
 
     request: list[dict[str, Any]] = []
     for message in messages:
+        if message.get("role") == "system" and not context_messages:
+            continue
         message = without_marker(message)
+        if request and message.get("role") == "user" and request[-1].get("role") == "system":
+            request.pop()
         if request and message.get("role") == "user" and request[-1].get("role") == "user":
             request[-1] = request[-1] | {
                 "content": blocks(request[-1].get("content")) + blocks(message.get("content"))
             }
         else:
             request.append(message)
-    if not rolling_breakpoint or len(request) < 2:
+    if not rolling_breakpoint or not any(m.get("role") == "assistant" for m in request):
         return request
     content = blocks(request[-1].get("content"))
     if content and isinstance(content[-1], dict):

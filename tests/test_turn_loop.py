@@ -2,13 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """What both turn loops hold to: cache bytes, the rolling breakpoint and the context
-block, eager dispatch, forced text, blocked results, compaction, the records a turn
-writes and reports, the session clock."""
+message, an append-only conversation with its thinking blocks intact, eager dispatch,
+forced text, the stop reasons that end a turn, blocked results, the records
+a turn writes and reports, the session clock."""
 
 from __future__ import annotations
 
 import asyncio
 import dataclasses
+import inspect
 import json
 import logging
 from dataclasses import dataclass
@@ -17,16 +19,29 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
+from anthropic import AsyncAnthropic
 from pydantic import ValidationError
 
+from commerce_common.config import CLEAR_TOOL_USES_EDIT, CONTEXT_MANAGEMENT_BETA
 from commerce_common.testing import (
+    FakeBlock,
     FakeClient,
+    cleared_tool_results,
+    create_response,
     text_block,
     text_message,
     tool_calls_message,
+    tool_use_block,
     tool_use_message,
 )
-from commerce_common.turn import CLEARED_RESULT, UNREADABLE_INPUT_TEXT, session_tag
+from commerce_common.turn import (
+    EMPTY_REPLY_NOTICE,
+    INTERRUPTED_RESULT_TEXT,
+    NO_REPLY_NOTICES,
+    UNREADABLE_INPUT_TEXT,
+    messages_api,
+    session_tag,
+)
 from commerce_common.types import ClockContext
 from merchant_agent_runtime import MerchantAgent
 from shopping_agent_runtime import ShoppingAgent
@@ -35,13 +50,12 @@ from shopping_agent_runtime import ShoppingAgent
 @dataclass(frozen=True)
 class Loop:
     agent: type
-    gated_turns: tuple[
-        tuple[str, str, dict[str, Any], int], ...
-    ]  # text, forced tool, its input, model calls
-    ungated_turn: str
+    user_text: str
     held_call: tuple[str, dict[str, Any]]  # a write the provenance gate holds in a fresh session
     dynamic_heading: str
-    read_call: tuple[str, dict[str, Any], str]  # an ungated read and the backend method behind it
+    read_call: tuple[
+        str, dict[str, Any], str
+    ]  # a read no gate holds and the backend method behind it
     # The reads a card needs, a card that enriches clean, and one that comes back with a note.
     card_reads: tuple[tuple[str, dict[str, Any]], ...]
     clean_card: tuple[str, dict[str, Any]]
@@ -50,15 +64,11 @@ class Loop:
 
 
 CHIPS = ("present_suggestions", {"suggestions": ["Compare the top two"]})
+EARLIER_MODEL = "claude-opus-5"
 
 ROLES = {
     "shopping": Loop(
         ShoppingAgent,
-        (
-            ("what's the restocking fee?", "search_policies", {"query": "restocking fee"}, 2),
-            ("Where's my order?", "get_orders", {}, 2),
-            ("Add AR-1602 to my cart.", "get_product_details", {"product_id": "AR-1602"}, 2),
-        ),
         "show me lightweight tents under $200",
         ("add_to_cart", {"product_id": "p-100", "quantity": 1}),
         "# Session context",
@@ -70,15 +80,6 @@ ROLES = {
     ),
     "merchant": Loop(
         MerchantAgent,
-        # The metrics terms force the snapshot and the change-shaped tail earns a third, reminded call.
-        (
-            (
-                "What's the conversion trend — should we drop the tote price by 10%?",
-                "get_business_snapshot",
-                {},
-                3,
-            ),
-        ),
         "Anything urgent this morning?",
         (
             "stage_inventory_action",
@@ -139,10 +140,15 @@ def _cached_bytes(call: dict[str, Any]) -> tuple[str, str]:
 
 
 def _context_block(call: dict[str, Any]) -> str:
-    """The per-request context: the second system block, behind the static block's marker."""
-    static, context = call["system"]
-    assert "cache_control" in static and "cache_control" not in context
-    return context["text"]
+    """The per-request context: the newest system-role message of the request, which
+    follows a user message; the system prompt itself is the one marked static block."""
+    (static,) = call["system"]
+    assert "cache_control" in static
+    messages = call["messages"]
+    newest = max(i for i, m in enumerate(messages) if m["role"] == "system")
+    assert messages[newest - 1]["role"] == "user"
+    (block,) = messages[newest]["content"]
+    return block["text"]
 
 
 def _marked_blocks(call: dict[str, Any]) -> list[dict[str, Any]]:
@@ -154,23 +160,13 @@ def _marked_blocks(call: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
-async def test_a_gated_turn_changes_only_tool_choice_between_iterations(loop, run, session):
-    for text, tool, tool_input, call_count in loop.gated_turns:
-        responses = [
-            tool_use_message(tool, tool_input),
-            *[text_message("Answered.")] * (call_count - 1),
-        ]
-        first, *rest = await run(text, responses, session=session)
-        assert len(rest) == call_count - 1
-        assert first["tool_choice"] == {"type": "tool", "name": tool}
-        assert rest[0]["tool_choice"] == {"type": "auto"}
-        assert all(_cached_bytes(call) == _cached_bytes(first) for call in rest), text
-        assert _context_block(first).startswith(loop.dynamic_heading)
-
-
-async def test_an_ungated_turn_runs_auto_from_the_first_iteration(loop, run, session):
-    (only,) = await run(loop.ungated_turn, [text_message("Here you go.")], session=session)
+async def test_rounds_run_on_auto_and_the_capped_round_forces_text(loop, run, session):
+    (only,) = await run(loop.user_text, [text_message("Here you go.")], session=session)
     assert only["tool_choice"] == {"type": "auto"}
+    (capped,) = await run(
+        loop.user_text, [text_message("...")], session=session, max_tool_iterations=0
+    )
+    assert capped["tool_choice"] == {"type": "none"}
 
 
 async def test_a_held_call_streams_as_a_blocked_result_and_an_answered_one_as_ok(
@@ -178,45 +174,80 @@ async def test_a_held_call_streams_as_a_blocked_result_and_an_answered_one_as_ok
 ):
     tool, args = loop.held_call
     script = [tool_use_message(tool, args), text_message("Let me look that up first.")]
-    _, events = await turn(loop.ungated_turn, script, session=session)
+    _, events = await turn(loop.user_text, script, session=session)
     (held,) = [event.data for event in events if event.type == "tool_result"]
     assert (
         held["status"] == "blocked" and held["reason"] == "provenance" and held["is_error"] is False
     )
     assert held["summary"]
-    _, read_tool, read_input, _ = loop.gated_turns[0]
+    read_tool, read_input, _ = loop.read_call
     script = [tool_use_message(read_tool, read_input), text_message("Done.")]
-    _, events = await turn(loop.ungated_turn, script, session=session)
+    _, events = await turn(loop.user_text, script, session=session)
     (answered,) = [event.data for event in events if event.type == "tool_result"]
     assert answered["status"] == "ok" and "reason" not in answered
     assert events[-1].type == "turn_complete"
 
 
-async def test_the_last_iteration_forces_text_even_on_a_gated_turn(loop, run, session):
-    for text, *_ in loop.gated_turns:
-        (only,) = await run(text, [text_message("...")], session=session, max_tool_iterations=0)
-        assert only["tool_choice"] == {"type": "none"}
-
-
-async def test_thinking_follows_the_configured_effort(loop, run, session):
-    (default,) = await run(loop.ungated_turn, [text_message("Here you go.")], session=session)
+async def test_thinking_follows_the_configured_mode_and_effort(loop, run, session):
+    (default,) = await run(loop.user_text, [text_message("Here you go.")], session=session)
     assert default["thinking"] == {"type": "adaptive"}
     assert default["output_config"] == {"effort": "low"}
-    (off,) = await run(
-        loop.ungated_turn, [text_message("Here you go.")], session=session, thinking_effort=None
+    (between,) = await run(
+        loop.user_text, [text_message("Ok.")], session=session, thinking_mode="between_tools"
     )
-    assert off["thinking"] == {"type": "disabled"} and "output_config" not in off
+    assert between["thinking"] == {"type": "between_tools"}
+    assert between["output_config"] == {"effort": "low"}
+    (least,) = await run(
+        loop.user_text, [text_message("Here you go.")], session=session, thinking_effort=None
+    )
+    assert least == default  # the 5.5 models reject thinking "disabled"
+
+
+async def test_tool_result_clearing_is_asked_of_the_server_only_when_configured(loop, run, session):
+    (off,) = await run(loop.user_text, [text_message("Here you go.")], session=session)
+    assert "context_management" not in off and "betas" not in off
+    tool, args, _ = loop.read_call
+    first, second = await run(
+        loop.user_text,
+        [tool_use_message(tool, args), text_message("Done.")],
+        session=session,
+        clear_tool_results_above_tokens=50_000,
+    )
+    assert first["betas"] == second["betas"] == [CONTEXT_MANAGEMENT_BETA]
+    edit = {"type": CLEAR_TOOL_USES_EDIT, "trigger": {"type": "input_tokens", "value": 50_000}}
+    assert first["context_management"] == second["context_management"] == {"edits": [edit]}
+    # Nothing else about the request changes, so the cached prefix is the same either way.
+    # The default request fits the plain Messages call and goes there; the configured one
+    # names a beta and goes through the SDK's beta namespace, whose call accepts its keys.
+    assert _cached_bytes(first) == _cached_bytes(off)
+    sdk = AsyncAnthropic(api_key="stub")
+    assert set(off) <= set(inspect.signature(sdk.messages.stream).parameters)
+    assert set(first) <= set(inspect.signature(sdk.beta.messages.stream).parameters)
+    assert messages_api(sdk, off) is sdk.messages and messages_api(sdk, first) is sdk.beta.messages
 
 
 # -- closing on a presentation round --------------------------------------------------------
 
 
-async def test_a_clean_card_round_with_the_chips_call_ends_the_turn(loop, config, turn, session):
-    assert config.close_on_presentation
+async def test_the_reply_text_comes_in_the_round_after_the_card_and_the_chips(loop, turn, session):
+    """A note the 5.5 models write beside a tool call comes back as a thinking block with no
+    text, so the loop asks for the round that carries the reply."""
     reads = [tool_use_message(*read) for read in loop.card_reads]
-    messages: list[dict[str, Any]] = [{"role": "user", "content": loop.ungated_turn}]
+    script = [*reads, tool_calls_message(loop.clean_card, CHIPS), text_message("Here is why.")]
+    calls, events = await turn(loop.user_text, script, session=session)
+    assert len(calls) == len(script)
+    shown = [e.type for e in events if e.type in ("ui", "text_delta")]
+    assert shown == ["ui", "ui", "text_delta"]
+    assert events[-1].type == "turn_complete" and events[-1].data["stop_reason"] == "end_turn"
+
+
+async def test_on_an_earlier_model_a_clean_card_round_with_the_chips_call_ends_the_turn(
+    loop, turn, session
+):
+    reads = [tool_use_message(*read) for read in loop.card_reads]
+    messages: list[dict[str, Any]] = [{"role": "user", "content": loop.user_text}]
     script = [*reads, tool_calls_message(loop.clean_card, CHIPS)]
-    calls, events = await turn(messages, script, session=session)
+    calls, events = await turn(messages, script, session=session, model=EARLIER_MODEL)
     assert len(calls) == len(reads) + 1
     assert events[-1].type == "turn_complete" and events[-1].data["stop_reason"] == "end_turn"
     assert [event.type for event in events[-2:]] == ["tool_result", "turn_complete"]
@@ -225,63 +256,59 @@ async def test_a_clean_card_round_with_the_chips_call_ends_the_turn(loop, config
     # The next turn's first request folds the customer's message into that one.
     messages.append({"role": "user", "content": "thanks"})
     calls, _ = await turn(messages, [text_message("Any time.")], session=session)
-    content = calls[0]["messages"][-1]["content"]
+    content = calls[0]["messages"][-2]["content"]
     assert [block["type"] for block in content] == ["tool_result", "tool_result", "text"]
 
 
 async def test_the_request_marks_the_streaming_cards_for_eager_input(loop, run, session):
-    (call,) = await run(loop.ungated_turn, [text_message("Here you go.")], session=session)
+    (call,) = await run(loop.user_text, [text_message("Here you go.")], session=session)
     eager = {tool["name"] for tool in call["tools"] if tool.get("eager_input_streaming")}
     assert eager == loop.partial_tools
     assert ["cache_control" in tool for tool in call["tools"]].count(True) == 1
     assert "cache_control" in call["tools"][-1]
 
 
-async def test_a_chipless_or_noted_card_round_or_the_switch_off_gets_a_closing_call(
-    loop, run, session
-):
+async def test_on_an_earlier_model_other_rounds_get_a_closing_call(loop, run, session):
+    earlier = {"session": session, "model": EARLIER_MODEL}
     reads = [tool_use_message(*read) for read in loop.card_reads]
     chipless = [*reads, tool_use_message(*loop.clean_card), tool_use_message(*CHIPS)]
-    assert len(await run(loop.ungated_turn, chipless, session=session)) == len(chipless)
+    assert len(await run(loop.user_text, chipless, **earlier)) == len(chipless)
     noted = [*reads, tool_calls_message(loop.noted_card, CHIPS), text_message("One was not found.")]
-    assert len(await run(loop.ungated_turn, noted, session=session)) == len(noted)
+    assert len(await run(loop.user_text, noted, **earlier)) == len(noted)
+    bare_chips = [tool_use_message(*CHIPS), text_message("Thirty days.")]
+    assert len(await run(loop.user_text, bare_chips, **earlier)) == len(bare_chips)
     script = [*reads, tool_calls_message(loop.clean_card, CHIPS), text_message(".")]
-    calls = await run(loop.ungated_turn, script, session=session, close_on_presentation=False)
-    assert len(calls) == len(script)
+    off = await run(loop.user_text, script, **earlier, close_on_presentation=False)
+    assert len(off) == len(script)
 
 
 # -- the rolling breakpoint and the context block -------------------------------------------
 
 
-async def test_the_marker_rolls_on_auto_rounds_and_skips_bare_and_forced_ones(loop, run, session):
+async def test_the_marker_rolls_on_auto_rounds_and_skips_bare_and_capped_ones(loop, run, session):
     tool, args, _ = loop.read_call
     script = [tool_use_message(tool, args), text_message("Done.")]
-    bare, grown = await run(loop.ungated_turn, script, session=session)
-    # The first call is auto but carries one message: nothing to roll over yet.
+    bare, grown = await run(loop.user_text, script, session=session)
+    # The first call is auto but carries no reply yet: nothing to roll over.
     assert bare["tool_choice"] == {"type": "auto"} and _marked_blocks(bare) == []
-    # The second call's marker sits on the newest persisted block, and the system blocks
-    # are the same bytes as the first call's, so the round reads the first call's span.
+    # The second call's marker sits on the newest persisted block, and the system and
+    # tools are the same bytes as the first call's, so the round reads the first call's
+    # span.
     content = grown["messages"][-1]["content"]
     assert _marked_blocks(grown) == [content[-1]]
     assert content[-1]["type"] == "tool_result"
-    assert grown["system"] == bare["system"]
+    assert _cached_bytes(grown) == _cached_bytes(bare)
     assert _context_block(grown).startswith(loop.dynamic_heading)
 
-    text, forced_tool, forced_input, call_count = loop.gated_turns[0]
-    script = [
-        tool_use_message(forced_tool, forced_input),
-        *[text_message("Answered.")] * (call_count - 1),
-    ]
-    calls = await run(text, script, session=session)
-    # A forced round keys the messages span differently, so it writes no marker; the
-    # auto rounds after it do.
-    assert _marked_blocks(calls[0]) == []
-    assert len(_marked_blocks(calls[1])) == 1
+    # The capped round keys the messages span differently, so it writes no marker.
+    script = [tool_use_message(tool, args), text_message("Done.")]
+    _, capped = await run(loop.user_text, script, session=session, max_tool_iterations=1)
+    assert capped["tool_choice"] == {"type": "none"} and _marked_blocks(capped) == []
 
 
 async def test_rolling_cache_off_sends_unmarked_requests(loop, run, session):
     calls = await run(
-        loop.ungated_turn,
+        loop.user_text,
         [text_message("Nothing urgent.")],
         session=session,
         rolling_conversation_cache=False,
@@ -290,28 +317,174 @@ async def test_rolling_cache_off_sends_unmarked_requests(loop, run, session):
     assert _context_block(calls[0]).startswith(loop.dynamic_heading)
 
 
-async def test_the_system_prompt_is_static_and_the_persisted_history_stays_clean(
+async def test_the_system_prompt_is_static_and_the_context_is_a_message_the_history_keeps(
     loop, turn, session
 ):
     tool, args, _ = loop.read_call
-    messages: list[dict[str, Any]] = [{"role": "user", "content": loop.ungated_turn}]
+    messages: list[dict[str, Any]] = [{"role": "user", "content": loop.user_text}]
     calls, _ = await turn(
         messages, [tool_use_message(tool, args), text_message("Done.")], session=session
     )
-    # The marked static block carries no per-request bytes; the context block behind it
-    # carries them all.
-    static, context = calls[0]["system"]
+    # The system prompt is the one marked static block and carries no per-request bytes.
+    (static,) = calls[0]["system"]
     assert static["cache_control"] == {"type": "ephemeral"}
     assert loop.dynamic_heading not in static["text"]
-    assert context["text"].startswith(loop.dynamic_heading)
-    # Markers exist on the outgoing requests only; the history the host persists keeps
-    # the user's message as it arrived and never carries the context.
-    assert messages[0] == {"role": "user", "content": loop.ungated_turn}
+    # The context went out as a system-role message right after the customer's, the same
+    # on both calls, and the persisted history keeps it there, unmarked.
+    assert _context_block(calls[0]) == _context_block(calls[1])
+    assert _context_block(calls[0]).startswith(loop.dynamic_heading)
+    assert messages[0] == {"role": "user", "content": loop.user_text}
+    assert [m["role"] for m in messages] == ["user", "system", "assistant", "user", "assistant"]
+    assert messages[1]["content"][0]["text"] == _context_block(calls[0])
     for message in messages:
         content = message["content"]
         if isinstance(content, list):
             assert all("cache_control" not in b for b in content if isinstance(b, dict))
-            assert all(loop.dynamic_heading not in str(b.get("text", "")) for b in content)
+
+
+async def test_each_turn_appends_its_context_and_the_next_request_extends_the_last(
+    loop, turn, session
+):
+    """The conversation is append-only: turn two's request begins with turn one's
+    persisted messages byte for byte (its context message included), then the new user
+    message and the new context; nothing earlier is edited, so the signed thinking blocks
+    in it stay valid and the whole prefix is a cache read."""
+    tool, args, _ = loop.read_call
+    thinking = FakeBlock(type="thinking", thinking="", signature="sig-turn-1")
+    first_round = create_response(thinking, tool_use_block(tool, args))
+    messages: list[dict[str, Any]] = [{"role": "user", "content": loop.user_text}]
+    calls, _ = await turn(messages, [first_round, text_message("Done.")], session=session)
+    after_turn_one = json.loads(json.dumps(messages))
+    assert [m["role"] for m in after_turn_one] == [
+        "user",
+        "system",
+        "assistant",
+        "user",
+        "assistant",
+    ]
+    # The thinking block went back as it arrived, empty text and signature included, on
+    # the turn's second call and in the stored conversation.
+    kept = {"type": "thinking", "thinking": "", "signature": "sig-turn-1"}
+    assert after_turn_one[2]["content"][0] == kept
+    assert calls[1]["messages"][2]["content"][0] == kept
+
+    messages.append({"role": "user", "content": "and the second one?"})
+    calls, _ = await turn(messages, [text_message("Here.")], session=session)
+    (request,) = calls
+    sent = request["messages"]
+    assert json.loads(json.dumps(sent[: len(after_turn_one)])) == after_turn_one
+    assert sent[len(after_turn_one)] == {"role": "user", "content": "and the second one?"}
+    assert sent[-1]["role"] == "system" and len(sent) == len(after_turn_one) + 2
+    assert _context_block(request).startswith(loop.dynamic_heading)
+    (block,) = sent[-1]["content"]
+    assert block["cache_control"] == {"type": "ephemeral"}  # the rolling marker, request only
+    assert "cache_control" not in messages[-2]["content"][0]
+    assert len(request["system"]) == 1
+
+
+# -- stop reasons that end the turn --------------------------------------------------------
+
+
+async def test_a_declined_round_ends_the_turn_with_a_notice_and_the_next_turn_still_goes_out(
+    loop, turn, session, caplog
+):
+    declined = create_response(stop_reason="refusal")
+    declined.stop_details = FakeBlock(type="refusal", category="cyber", explanation="not logged")
+    messages: list[dict[str, Any]] = [{"role": "user", "content": loop.user_text}]
+    with caplog.at_level(logging.WARNING):
+        calls, events = await turn(messages, [declined], session=session)
+    assert len(calls) == 1
+    assert [e.type for e in events[-2:]] == ["error", "turn_complete"]
+    assert events[-2].data["message"] == NO_REPLY_NOTICES["refusal"]
+    assert events[-1].data["stop_reason"] == "refusal"
+    (record,) = [r for r in caplog.records if "turn ended by the model" in r.getMessage()]
+    assert "stop=refusal category=cyber" in record.getMessage()
+    assert "not logged" not in caplog.text and record.name == loop.agent.__module__
+    # Nothing came back, so the history is the customer's message and the turn's context;
+    # the next request leaves that context out (the API takes a system-role message only
+    # ahead of a reply or at the end) and folds the two customer messages into one.
+    assert [m["role"] for m in messages] == ["user", "system"]
+    messages.append({"role": "user", "content": "hello?"})
+    calls, events = await turn(messages, [text_message("Hi.")], session=session)
+    assert [m["role"] for m in calls[0]["messages"]] == ["user", "system"]
+    assert [b["text"] for b in calls[0]["messages"][0]["content"]] == [loop.user_text, "hello?"]
+    assert not [e for e in events if e.type == "error"]
+
+    overflow = create_response(text_block("So far"), stop_reason="model_context_window_exceeded")
+    _, events = await turn(loop.user_text, [overflow], session=session)
+    assert events[-2].data["message"] == NO_REPLY_NOTICES["model_context_window_exceeded"]
+
+
+async def test_a_turn_that_shows_nothing_ends_with_a_notice_instead_of_silence(
+    loop, turn, session, caplog
+):
+    """A round can come back with no content at all; the person gets a line to act on
+    and the log says so."""
+    with caplog.at_level(logging.WARNING):
+        calls, events = await turn(
+            loop.user_text, [create_response(stop_reason="end_turn")], session=session
+        )
+    assert len(calls) == 1 and [e.type for e in events] == ["error", "turn_complete"]
+    assert events[0].data["message"] == EMPTY_REPLY_NOTICE
+    # Chips with no text after them answer nothing either.
+    script = [tool_calls_message(CHIPS), create_response(stop_reason="end_turn")]
+    _, events = await turn(loop.user_text, script, session=session)
+    assert [e.data["component"] for e in events if e.type == "ui"] == ["suggestions"]
+    assert events[-2].type == "error" and events[-2].data["message"] == EMPTY_REPLY_NOTICE
+    assert any("turn ended with nothing shown" in r.getMessage() for r in caplog.records)
+    # A reply of any kind, text or a component, is not followed by the notice.
+    _, events = await turn(loop.user_text, [text_message("Here.")], session=session)
+    assert "error" not in [e.type for e in events]
+
+
+async def test_a_declined_round_keeps_the_outcome_of_a_call_that_already_ran(loop, turn, session):
+    """Eager dispatch runs a call as soon as its block closes. When that same round then
+    ends on a decline, the call's real result reaches the host and the transcript, so the
+    next turn does not repeat a write that finished; a call that never started would be
+    closed as not run instead."""
+    tool, args, _ = loop.read_call
+    declined = create_response(tool_use_block(tool, args), stop_reason="refusal")
+    declined.stop_details = FakeBlock(type="refusal", category="cyber", explanation="x")
+    messages: list[dict[str, Any]] = [{"role": "user", "content": loop.user_text}]
+    calls, events = await turn(messages, [declined], session=session)
+    assert len(calls) == 1
+    assert [e.type for e in events].count("tool_call") == 1
+    assert [e.type for e in events].count("tool_result") == 1
+    assert [e.type for e in events[-2:]] == ["error", "turn_complete"]
+    assert [m["role"] for m in messages] == ["user", "system", "assistant", "user"]
+    (result,) = messages[-1]["content"]
+    assert result["type"] == "tool_result" and result["tool_use_id"] == "tu-1"
+    assert not result.get("is_error")
+    assert INTERRUPTED_RESULT_TEXT not in json.dumps(result)
+
+
+async def test_a_host_that_stops_at_the_first_result_still_stores_every_finished_call(
+    loop, backend, skills, config, state, session
+):
+    tool, args, _ = loop.read_call
+    blocks = [tool_use_block(tool, args, f"tu-{n}") for n in (1, 2)]
+    client = FakeClient([create_response(*blocks, stop_reason="refusal")])
+    agent = loop.agent(backend=backend, skills=skills, config=config, client=client)
+    messages: list[dict[str, Any]] = [{"role": "user", "content": loop.user_text}]
+    events = agent.stream_turn(messages, session, state)
+    async for event in events:
+        if event.type == "tool_result":
+            break
+    await events.aclose()
+    assert [r["tool_use_id"] for r in messages[-1]["content"]] == ["tu-1", "tu-2"]
+    assert INTERRUPTED_RESULT_TEXT not in json.dumps(messages)
+
+
+async def test_output_cut_off_by_the_token_limit_is_not_run_or_sent_back(loop, turn, session):
+    tool, args, _ = loop.read_call
+    unsigned = FakeBlock(type="thinking", thinking="", signature="")
+    cut = create_response(unsigned, tool_use_block(tool, args), stop_reason="max_tokens")
+    calls, events = await turn(loop.user_text, [cut, text_message("Again.")], session=session)
+    (result,) = [e.data for e in events if e.type == "tool_result"]
+    assert result["is_error"] and [e.type for e in events].count("tool_call") == 1
+    assistant, results = calls[1]["messages"][-2:]
+    assert [block["type"] for block in assistant["content"]] == ["tool_use"]
+    assert results["content"][0]["content"] == UNREADABLE_INPUT_TEXT
 
 
 # -- eager dispatch ------------------------------------------------------------------------
@@ -354,6 +527,7 @@ async def test_eager_dispatch_executes_while_the_stream_is_still_open(
         return GateStream(stream, release) if next(gated, False) else stream
 
     client.messages.stream = gate_first
+    client.beta.messages.stream = gate_first
 
     started = asyncio.Event()
     original_read = getattr(backend, backend_method)
@@ -366,7 +540,7 @@ async def test_eager_dispatch_executes_while_the_stream_is_still_open(
     agent = loop.agent(backend=backend, skills=skills, config=config, client=client)
 
     async def consume():
-        messages = [{"role": "user", "content": loop.ungated_turn}]
+        messages = [{"role": "user", "content": loop.user_text}]
         return [event async for event in agent.stream_turn(messages, session, state)]
 
     turn_task = asyncio.create_task(consume())
@@ -400,7 +574,7 @@ async def test_the_status_line_reaches_the_host_and_never_the_tool(
         return await original(*call_args, **call_kwargs)
 
     monkeypatch.setattr(backend, backend_method, observed)
-    messages = [{"role": "user", "content": loop.ungated_turn}]
+    messages = [{"role": "user", "content": loop.user_text}]
     script = [tool_use_message(tool, {"status": STATUS_IN, **args}), text_message("Done.")]
     _, events = await turn(messages, script, session=session)
 
@@ -415,7 +589,7 @@ async def test_the_status_line_reaches_the_host_and_never_the_tool(
     (result,) = [e for e in events if e.type == "tool_result"]
     assert result.data["status"] == "ok"
     # The conversation keeps what the model wrote; only the tool never sees it.
-    (recorded,) = [block for block in messages[1]["content"] if block.get("type") == "tool_use"]
+    (recorded,) = [block for block in messages[2]["content"] if block.get("type") == "tool_use"]
     assert recorded["input"]["status"] == STATUS_IN
 
 
@@ -424,11 +598,11 @@ async def test_a_presentation_call_is_not_stripped(loop, turn, session):
     its payload model drops what it does not declare."""
     reads = [tool_use_message(*read) for read in loop.card_reads]
     name, payload = loop.clean_card
-    script = [*reads, tool_calls_message((name, payload | {"status": "x"}), CHIPS)]
-    calls, events = await turn(loop.ungated_turn, script, session=session)
+    card = tool_calls_message((name, payload | {"status": "x"}), CHIPS)
+    calls, events = await turn(loop.user_text, [*reads, card, text_message(".")], session=session)
     (card_call,) = [e for e in events if e.type == "tool_call" and e.data["tool"] == name]
     assert card_call.data["input"]["status"] == "x" and "label" not in card_call.data
-    assert len(calls) == len(reads) + 1  # the card rendered clean and the turn closed
+    assert len(calls) == len(reads) + 2  # the card rendered clean; the reply closed the turn
 
 
 # -- tool input that never became JSON -----------------------------------------------------
@@ -452,16 +626,17 @@ async def test_tool_input_the_accumulator_rejects_comes_back_as_an_error_and_the
     first.content.insert(0, text_block("Here is what fits."))
     retry = tool_calls_message((card, payload, "tu-again"), CHIPS)
     chunks = {1 + len(reads): [encoded[:9], rejected]}
-    messages: list[dict[str, Any]] = [{"role": "user", "content": loop.ungated_turn}]
+    messages: list[dict[str, Any]] = [{"role": "user", "content": loop.user_text}]
     with caplog.at_level(logging.INFO):
-        calls, events = await turn(messages, [first, retry], session=session, chunks=chunks)
+        script = [first, retry, text_message("That is the one.")]
+        calls, events = await turn(messages, script, session=session, chunks=chunks)
 
     assert events[-1].type == "turn_complete" and events[-1].data["stop_reason"] == "end_turn"
-    assert not [e for e in events if e.type == "error"] and len(calls) == 2
+    assert not [e for e in events if e.type == "error"] and len(calls) == 3
     # The abandoned round counts toward the turn's usage and writes its model-call record.
-    assert events[-1].data["usage"]["input_tokens"] == 2
+    assert events[-1].data["usage"]["input_tokens"] == 3
     calls = [r.getMessage() for r in caplog.records if r.getMessage().startswith("model call")]
-    assert len(calls) == 2 and "stop=abandoned" in calls[0]
+    assert len(calls) == 3 and "stop=abandoned" in calls[0]
     results = {e.data["id"]: e.data for e in events if e.type == "tool_result"}
     assert results["tu-card"]["is_error"] and results["tu-card"]["summary"] == UNREADABLE_INPUT_TEXT
     assert all(results[read[2]]["status"] == "ok" for read in reads)
@@ -469,12 +644,12 @@ async def test_tool_input_the_accumulator_rejects_comes_back_as_an_error_and_the
     announced = {e.data["id"]: e.data for e in events if e.type == "tool_call"}
     assert announced["tu-card"]["input"] == {} and set(announced) == set(results)
     # The salvaged round is in the conversation: the text, the reads, the card with no input.
-    salvaged = messages[1]["content"]
+    salvaged = messages[2]["content"]
     assert salvaged[0] == {"type": "text", "text": "Here is what fits."}
     assert [block.get("id") for block in salvaged[1:]] == [*(r[2] for r in reads), "tu-card"]
     assert salvaged[-1]["input"] == {}
-    assert [b["tool_use_id"] for b in messages[2]["content"]] == [*(r[2] for r in reads), "tu-card"]
-    # The next round's card rendered and its chips closed the turn.
+    assert [b["tool_use_id"] for b in messages[3]["content"]] == [*(r[2] for r in reads), "tu-card"]
+    # The next round's card and its chips rendered.
     rendered = [e.data for e in events if e.type == "ui"]
     assert [ui.get("stream_id") for ui in rendered[-2:]] == ["tu-again", "tu-2"]
     (record,) = [r for r in caplog.records if r.getMessage().startswith("tool input unreadable")]
@@ -493,7 +668,7 @@ async def test_only_the_accumulators_value_error_is_salvaged(
             raise ValueError("client misconfigured")
 
     agent = loop.agent(backend=backend, skills=skills, config=config, client=Failing([]))
-    messages = [{"role": "user", "content": loop.ungated_turn}]
+    messages = [{"role": "user", "content": loop.user_text}]
     with pytest.raises(ValueError, match="client misconfigured"):
         _ = [e async for e in agent.stream_turn(messages, session, state)]
 
@@ -514,7 +689,7 @@ async def test_eager_dispatch_off_runs_the_tool_once_and_no_status_line_means_no
 ):
     tool, args, _ = loop.read_call
     script = [tool_use_message(tool, args), text_message("Done.")]
-    _, events = await turn(loop.ungated_turn, script, session=session, eager_tool_dispatch=False)
+    _, events = await turn(loop.user_text, script, session=session, eager_tool_dispatch=False)
     (call,) = [e for e in events if e.type == "tool_call"]
     assert "label" not in call.data and call.data["input"] == args
     (result,) = [e for e in events if e.type == "tool_result"]
@@ -523,43 +698,35 @@ async def test_eager_dispatch_off_runs_the_tool_once_and_no_status_line_means_no
     assert kinds.index("tool_call") < kinds.index("tool_result") < kinds.index("turn_complete")
 
 
-async def test_a_turn_that_reaches_the_limit_ends_by_compacting_and_is_reported(
-    loop, turn, session, caplog
-):
-    history: list[dict[str, Any]] = [{"role": "user", "content": "earlier"}]
-    for index in range(3):
-        history += [
-            {
-                "role": "assistant",
-                "content": [{"type": "tool_use", "id": f"t{index}", "name": "x", "input": {}}],
-            },
-            {
-                "role": "user",
-                "content": [
-                    {"type": "tool_result", "tool_use_id": f"t{index}", "content": "r" * 400}
-                ],
-            },
-        ]
-    history.append({"role": "user", "content": loop.ungated_turn})
-    script = [text_message("Still here.")]  # the fake usage counts one prompt token
+async def test_a_turn_reports_its_usage_and_tags_its_model_call_record(loop, turn, session, caplog):
     with caplog.at_level(logging.INFO):
-        _, events = await turn(history, script, session=session, compact_history_above_tokens=1)
-
-    assert history[2]["content"][0]["content"] == CLEARED_RESULT  # what the host stores afterwards
-    assert history[-2]["content"] == loop.ungated_turn
+        _, events = await turn(loop.user_text, [text_message("Still here.")], session=session)
     done = events[-1].data
+    assert set(done) == {"stop_reason", "usage", "elapsed_ms", "results_cleared"}
     assert set(done["usage"]) == {
         "input_tokens",
         "output_tokens",
         "cache_read_input_tokens",
         "cache_creation_input_tokens",
     }
-    assert isinstance(done["elapsed_ms"], int) and done["results_cleared"] == 3
+    assert isinstance(done["elapsed_ms"], int)
     lines = [(record.name, record.getMessage()) for record in caplog.records]
     (call_line,) = [line for name, line in lines if name == loop.agent.__module__]
     assert f"model call session={session_tag(session.session_id)} round=0" in call_line
     assert session.session_id not in call_line
-    assert "history compacted" in lines[-1][1]  # compaction is the turn's last act
+
+
+async def test_what_the_server_cleared_is_a_record_next_to_the_calls(loop, turn, session, caplog):
+    final = cleared_tool_results(text_message("Still here."), tool_uses=4, tokens=61_000)
+    with caplog.at_level(logging.INFO):
+        _, events = await turn(
+            loop.user_text, [final], session=session, clear_tool_results_above_tokens=50_000
+        )
+    assert events[-1].data["results_cleared"] == 0  # the stored conversation is unchanged
+    lines = [r.getMessage() for r in caplog.records if r.name == loop.agent.__module__]
+    (edit_line,) = [line for line in lines if line.startswith("context edited")]
+    assert f"session={session_tag(session.session_id)} round=0" in edit_line
+    assert "cleared_tool_uses=4 cleared_input=61000" in edit_line
 
 
 async def test_local_time_renders_only_from_the_sessions_own_clock(run, session):

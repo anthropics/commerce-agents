@@ -33,8 +33,8 @@ class PresentMetricsPayload(PresentationPayload):
 class DigestItem(BaseModel):
     kind: Literal["low_stock", "slow_mover", "order_issue", "metric", "pending_change", "note"]
     ref_id: str | None = Field(default=None, max_length=64)
-    headline: str = Field(max_length=120)
-    why_it_matters: str | None = Field(default=None, max_length=160)
+    headline: str = Field(max_length=200)
+    why_it_matters: str | None = Field(default=None, max_length=240)
 
 
 class PresentDigestPayload(PresentationPayload):

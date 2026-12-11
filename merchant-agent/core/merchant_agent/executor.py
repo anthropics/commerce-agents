@@ -13,7 +13,14 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from commerce_common.delegation import DelegateExtension
-from commerce_common.execution import BaseToolExecutor, Handler, parse_argument
+from commerce_common.execution import (
+    ArgumentT,
+    BaseToolExecutor,
+    Handler,
+    list_argument,
+    object_argument,
+    parse_argument,
+)
 from commerce_common.fencing import truncate_display
 from commerce_common.memory import MemoryRuntime
 from commerce_common.presentation import PresentationExtension
@@ -39,14 +46,12 @@ from .gates import (
     check_listing_provenance,
     check_listing_record_read,
     check_promotion_depth,
-    coerce_array_arg,
-    coerce_object_arg,
     guardrail_block_message,
     take_discard_actor_kind,
 )
 from .memory import MERCHANT_MEMORY_EXTRACTION_PROMPT
 from .serialization import (
-    alert_record,
+    inventory_alert_summary,
     listing_details_payload,
     pricing_context_payload,
     search_result_text,
@@ -191,7 +196,7 @@ class MerchantToolExecutor(BaseToolExecutor):
     async def _search_listings(self, tool_input: dict[str, Any]) -> ToolOutcome:
         query = self._sanitize(tool_input.get("query"), 300)
         filters = (
-            parse_argument(ListingFilters, tool_input["filters"])
+            parse_argument(ListingFilters, tool_input["filters"], "filters")
             if tool_input.get("filters")
             else None
         )
@@ -210,8 +215,7 @@ class MerchantToolExecutor(BaseToolExecutor):
 
     async def _get_inventory_alerts(self, _: dict[str, Any]) -> ToolOutcome:
         alerts = await self._backend.get_inventory_alerts(self._session)
-        payload = [alert_record(alert) for alert in alerts]
-        return self._fenced(payload or {"note": "No inventory alerts right now."})
+        return self._fenced(inventory_alert_summary(alerts))
 
     async def _get_order_issues(self, _: dict[str, Any]) -> ToolOutcome:
         issues = await self._backend.get_order_issues(self._session)
@@ -245,6 +249,14 @@ class MerchantToolExecutor(BaseToolExecutor):
             for key, value in tool_input.items()
         }
 
+    @staticmethod
+    def _items(model: type[ArgumentT], tool_input: dict[str, Any]) -> list[ArgumentT]:
+        """The call's ``items`` array parsed into ``model``, each issue located by index."""
+        return [
+            parse_argument(model, item, f"items.{index}")
+            for index, item in enumerate(list_argument(tool_input.get("items"), "items"))
+        ]
+
     async def _staged(self, change: StagedChange) -> ToolOutcome:
         """The staged record for the model and the ``change_update`` for the host; with
         ``stage_shows_preview`` on, also the preview card, produced by the same runner
@@ -268,32 +280,29 @@ class MerchantToolExecutor(BaseToolExecutor):
             self._state, listing_id
         ):
             return held
-        fields = coerce_object_arg(tool_input.get("fields")) or {}
+        fields = object_argument(tool_input.get("fields"), "fields")
         if not fields:
             return ToolOutcome.error("No fields to change.")
         # The content goes live once approved: an over-cap value is refused with the
         # limit named rather than truncated into a live listing.
         cap = self._config.max_listing_field_chars
-        for name, value in fields.items():
+        cleaned = {
+            str(name): self._sanitize(value, None) if isinstance(value, str) else value
+            for name, value in fields.items()
+        }
+        for name, value in cleaned.items():
             if isinstance(value, str) and len(value) > cap:
                 return ToolOutcome.error(
                     f"'{name}' is {len(value)} characters; the limit per listing field "
                     f"is {cap}. Shorten it and stage the update again."
                 )
-        cleaned = {
-            str(name): self._sanitize(value, cap) if isinstance(value, str) else value
-            for name, value in fields.items()
-        }
         change = await self._backend.stage_listing_update(
             self._session, listing_id, cleaned, self._note(tool_input)
         )
         return await self._staged(change)
 
     async def _stage_price_update(self, tool_input: dict[str, Any]) -> ToolOutcome:
-        items = [
-            parse_argument(PriceUpdateItem, item)
-            for item in coerce_array_arg(tool_input.get("items")) or []
-        ]
+        items = self._items(PriceUpdateItem, tool_input)
         if not items:
             return ToolOutcome.error("No price changes to stage.")
         ids = [item.listing_id for item in items]
@@ -307,10 +316,7 @@ class MerchantToolExecutor(BaseToolExecutor):
         return await self._staged(change)
 
     async def _stage_inventory_action(self, tool_input: dict[str, Any]) -> ToolOutcome:
-        items = [
-            parse_argument(InventoryActionItem, item)
-            for item in coerce_array_arg(tool_input.get("items")) or []
-        ]
+        items = self._items(InventoryActionItem, tool_input)
         if not items:
             return ToolOutcome.error("No inventory actions to stage.")
         restocked = [item.listing_id for item in items if item.action == "restock"]

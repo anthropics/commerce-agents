@@ -42,8 +42,9 @@ class MerchantBackend(ABC):
     results, never a token. The backend enforces the business rules (the guardrails in
     changes.py plus its own) and stamps the session's operator on every change. A method for a system
     the deployment does not have raises :class:`~merchant_agent.changes.ChangeNotApplicable`
-    naming what is unmanaged, which the executor relays; any other exception is reported
-    as a temporary failure.
+    naming what is unmanaged, and a business rule the backend enforces raises
+    :class:`~merchant_agent.changes.GuardrailViolation`; the executor relays both, the
+    second as a held change. Any other exception is reported as a temporary failure.
 
     Listings with options (``Listing.options``). Search returns the family, never its
     variants. ``get_listing`` and ``get_pricing_context`` on the family return a row per
@@ -182,7 +183,8 @@ class MerchantBackend(ABC):
         then mark it applied and stamp who applied it and when. This method is the platform
         write. A backend that only updates its ledger has changed nothing the store can see.
         Refuse a change that is not currently staged, and raise on a failed write so the
-        change stays staged."""
+        change stays staged. A backend passes the ledger a ``live_value`` lookup so a change
+        staged against a value that has since changed is refused rather than applied."""
 
     @abstractmethod
     async def discard_change(

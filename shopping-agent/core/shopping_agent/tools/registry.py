@@ -17,7 +17,6 @@ from commerce_common.presentation import PresentationExtension
 from ..config import ShoppingAgentConfig
 
 _SESSION_PRODUCT_ID = "product_id returned by a tool this session."
-_STATUS_READER = "the customer"
 
 
 def _product_id(role: str = _SESSION_PRODUCT_ID) -> dict[str, Any]:
@@ -83,9 +82,9 @@ def build_tools(
         {
             "name": LOAD_SKILL,
             "description": (
-                "Load the rules of the flow whose entry in the skill index the request "
-                "matches; they are not in your prompt. Call it in the same round as the "
-                "flow's first read and follow them for the rest of the flow."
+                "Load the rules of the flow whose skill index entry the request matches, in "
+                "the same round as the flow's first read, and follow them for the rest of "
+                "the flow."
             ),
             "input_schema": {
                 "type": "object",
@@ -150,10 +149,7 @@ def build_tools(
         {
             "name": "add_to_cart",
             "description": (
-                "Add a product, or the chosen variant of a product with options, by a "
-                "product_id a catalog or order tool returned this session; quantity defaults "
-                "to 1. If the result says the item is unavailable, say so and offer an "
-                "alternative; add that only once the customer chooses it."
+                "Add a product, or the chosen variant of a product with options, by product_id."
             ),
             "input_schema": {
                 "type": "object",
@@ -178,8 +174,8 @@ def build_tools(
                     "product_id": _product_id("product_id of a line already in the cart."),
                     "quantity": {
                         "type": "integer",
-                        "minimum": 1,
-                        "description": "New quantity for the line.",
+                        "minimum": 0,
+                        "description": "New quantity for the line; 0 removes the line.",
                     },
                 },
                 "required": ["product_id", "quantity"],
@@ -200,17 +196,14 @@ def build_tools(
         },
         {
             "name": "get_preferences",
-            "description": (
-                "The customer's profile and saved preferences. Usually already in the "
-                "Session context block; call this only when it is missing there."
-            ),
+            "description": "The customer's profile and saved preferences.",
             "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
         },
         {
             "name": "get_orders",
             "description": (
                 "Recent orders with status and estimated delivery. Use for a status question "
-                "that names no order and for a request to buy something again."
+                "that names no order."
             ),
             "input_schema": {
                 "type": "object",
@@ -277,9 +270,8 @@ def build_tools(
             "description": (
                 "Save a durable fact about the customer when they ask you to remember "
                 "something or state a standing rule about how they shop. An ask to remember "
-                "is the memory-personalization flow, and its skill says how the fact is "
-                "worded: read it in the same round. Save the need an item reveals, never "
-                "product or policy text."
+                "is the memory-personalization flow, whose skill says how the fact is "
+                "worded. Save the need an item reveals, never product or policy text."
             ),
             "input_schema": {
                 "type": "object",
@@ -331,7 +323,7 @@ def build_tools(
         {
             "name": "present_products",
             "description": (
-                "Show products from this session's results as cards; the UI fills in title, "
+                "Show products as cards; the UI fills in title, "
                 "price, and image. Layout: carousel by default, grid to scan many options, "
                 "list when order matters. Each pick's reason is the one judgment of yours on "
                 "the card."
@@ -353,7 +345,7 @@ def build_tools(
                         "items": {
                             "type": "object",
                             "properties": {
-                                "product_id": _product_id(),
+                                "product_id": {"type": "string"},
                                 "reason": {
                                     "type": "string",
                                     "maxLength": 140,
@@ -372,7 +364,7 @@ def build_tools(
         {
             "name": "present_comparison",
             "description": (
-                "Compare 2-4 finalists side by side, with pros, cons, and what each is best "
+                "Compare finalists side by side, with pros, cons, and what each is best "
                 "for. Use it once the customer has narrowed to them or asks how they differ; "
                 "a fresh shortlist goes through present_products. The UI adds the price "
                 "delta; your text says what the extra money buys."
@@ -389,7 +381,7 @@ def build_tools(
                         "items": {
                             "type": "object",
                             "properties": {
-                                "product_id": _product_id(),
+                                "product_id": {"type": "string"},
                                 "pros": {
                                     "type": "array",
                                     "items": {"type": "string"},
@@ -512,7 +504,7 @@ def build_tools(
                         "type": "array",
                         "items": {"type": "string"},
                         "maxItems": 8,
-                        "description": "Products from this session the guide relates to.",
+                        "description": "Products the guide relates to.",
                     },
                     "sources": {
                         "type": "array",
@@ -542,7 +534,7 @@ def build_tools(
                     "summary": {
                         "type": "string",
                         "maxLength": 300,
-                        "description": "Current state and expected date, in a sentence.",
+                        "description": "One sentence for the customer; the card itself shows the status, dates, and items.",
                     },
                     "next_step": {
                         "type": "string",
@@ -580,12 +572,7 @@ def build_tools(
         },
         {
             "name": "present_suggestions",
-            "description": (
-                "Give the turn its 1-4 chips; it ends the reply. Call it in the same round "
-                "as the turn's last component, without waiting for that component's result. "
-                "Alone, after the text, only on a turn with no component (a terms answer, a "
-                "clarifying question, a confirmed add or save)."
-            ),
+            "description": "Give the turn its chips.",
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -594,10 +581,7 @@ def build_tools(
                         "items": {"type": "string"},
                         "minItems": 1,
                         "maxItems": 4,
-                        "description": (
-                            "1-4 chips, each a brief imperative and each a different kind "
-                            "of step; leave out anything this turn already displayed."
-                        ),
+                        "description": "The chips, as the customer would word them.",
                     },
                 },
                 "required": ["suggestions"],
@@ -607,7 +591,7 @@ def build_tools(
     ]
 
     absent = config.absent_tools()
-    tools = [with_status(tool, _STATUS_READER) for tool in tools if tool["name"] not in absent]
+    tools = [with_status(tool) for tool in tools if tool["name"] not in absent]
     tools += [tool for tool in presentation if tool["name"] not in absent]
 
     if config.enable_disclosures:
@@ -624,7 +608,6 @@ def build_tools(
                     "type": "object",
                     "properties": {
                         "product_id": _product_id("The product the terms attach to."),
-                        "title": _title("disclosure box"),
                     },
                     "required": ["product_id"],
                     "additionalProperties": False,

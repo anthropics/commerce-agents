@@ -74,7 +74,9 @@ class ResetRequest(BaseModel):
 
 
 class StorefrontHost:
-    """The constructed storefront: the app plus the handles a vertical's own routes use."""
+    """The constructed storefront: the app plus the handles a vertical's own routes use.
+    A deployment passes its ``SessionStore`` subclass as ``sessions``; left out, session
+    records stay in this process's memory."""
 
     def __init__(
         self,
@@ -84,13 +86,14 @@ class StorefrontHost:
         agent: ShoppingAgent,
         env_hint: str,
         cart_extras: Callable[[StorefrontRecord], dict[str, Any]] | None,
+        sessions: SessionStore[ShoppingSessionState] | None = None,
         on_startup: Sequence[Callable[[], Awaitable[None]]] = (),
     ) -> None:
         self.app = build_app(title, on_startup)
         self.backend = backend
         self.agent = agent
         self.memory_store = cast(MemoryStore, agent.memory.store)
-        self.sessions: SessionStore[ShoppingSessionState] = SessionStore(ShoppingSessionState)
+        self.sessions = sessions if sessions is not None else SessionStore(ShoppingSessionState)
         # The parameter annotation a vertical's own routes use: ``record: host.CurrentSession``.
         self.CurrentSession = session_dependency(self.sessions, "/api/session")
         self._env_hint = env_hint
@@ -166,6 +169,7 @@ def build_storefront_host(
     backend: DemoStorefront,
     agent: ShoppingAgent,
     memory_seeder: MemorySeeder,
+    sessions: SessionStore[ShoppingSessionState] | None = None,
     product_of: Callable[[str], ProductDetails | None] | None = None,
     product_detail: Callable[[ProductDetails], dict[str, Any]] | None = None,
     cart_extras: Callable[[StorefrontRecord], dict[str, Any]] | None = None,
@@ -181,6 +185,7 @@ def build_storefront_host(
         agent=agent,
         env_hint=f"examples/{example_root.name}/.env",
         cart_extras=cart_extras,
+        sessions=sessions,
         # Seed the memory fixtures when the app starts, inside its event loop.
         on_startup=[lambda: memory_seeder.seed_at_boot(cast(MemoryStore, agent.memory.store))],
     )

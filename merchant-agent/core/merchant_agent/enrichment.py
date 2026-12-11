@@ -30,7 +30,7 @@ from .tools.presentation import (
     PresentDigestPayload,
     PresentMetricsPayload,
 )
-from .types import MerchantSessionState
+from .types import MerchantSessionState, MetricSeries
 
 # -- present_metrics --------------------------------------------------------------------
 
@@ -50,14 +50,17 @@ def resolve_campaign_metric(state: MerchantSessionState, pick: str) -> dict[str,
     budget, or roas; the longest matching campaign token wins."""
     text = pick.lower()
     matches = [
-        (len(token), campaign)
+        (token, campaign)
         for campaign in state.seen_campaigns.values()
         for token in (campaign.campaign_id.lower(), campaign.name.lower())
         if token in text
     ]
     if not matches:
         return None
-    campaign = max(matches, key=lambda match: match[0])[1]
+    campaign = max(matches, key=lambda match: len(match[0]))[1]
+    # The measure is read outside the campaign's name: it may be called "Revenue Rescue".
+    for token in (campaign.campaign_id.lower(), campaign.name.lower()):
+        text = text.replace(token, " ")
     currency: str | None = campaign.currency
     value: float | None
     if "roas" in text or "return on ad spend" in text:
@@ -119,31 +122,61 @@ def resolve_analysis_metric(state: MerchantSessionState, pick: str) -> dict[str,
     return None
 
 
+def resolve_segment_series(state: MerchantSessionState, pick: str) -> MetricSeries | None:
+    """The queried series whose metric and segment make up the whole pick ("sales
+    kids-room", "Kids room: sales")."""
+
+    def words(text: str) -> list[str]:
+        return sorted(re.findall(r"[a-z0-9]+", text.lower()))
+
+    return next(
+        (
+            series
+            for series in state.seen_series.values()
+            if series.points
+            and series.segment
+            and words(f"{series.metric} {series.segment}") == words(pick)
+        ),
+        None,
+    )
+
+
+def _snapshot_values(state: MerchantSessionState) -> dict[str, tuple[float, float | None]]:
+    """The figures the session's latest snapshot supplies, each with its change; a figure
+    the snapshot leaves None is absent."""
+    snapshot = state.latest_snapshot
+    if snapshot is None:
+        return {}
+    values = {
+        "sales": (snapshot.sales, snapshot.sales_change_pct),
+        "orders": (float(snapshot.orders), snapshot.orders_change_pct),
+        "traffic": (snapshot.traffic, snapshot.traffic_change_pct),
+        "conversion_rate": (snapshot.conversion_rate, snapshot.conversion_change_pct),
+        "average_order_value": (snapshot.average_order_value, None),
+    }
+    return {key: (value, change) for key, (value, change) in values.items() if value is not None}
+
+
 def resolve_metrics(
     state: MerchantSessionState, picks: list[MetricPick]
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Each pick as a tile from the snapshot, a queried series, a campaign, or an
     analysis, plus the picks nothing this session can supply."""
     snapshot = state.latest_snapshot
-    snapshot_values: dict[str, tuple[float | None, float | None]] = {}
-    if snapshot is not None:
-        snapshot_values = {
-            "sales": (snapshot.sales, snapshot.sales_change_pct),
-            "orders": (float(snapshot.orders), snapshot.orders_change_pct),
-            "traffic": (snapshot.traffic, snapshot.traffic_change_pct),
-            "conversion_rate": (snapshot.conversion_rate, snapshot.conversion_change_pct),
-            "average_order_value": (snapshot.average_order_value, None),
-        }
+    snapshot_values = _snapshot_values(state)
     resolved: list[dict[str, Any]] = []
     missing: list[str] = []
     for pick in picks:
         key = pick.metric.strip().lower().replace(" ", "_")
         series = state.seen_series.get(pick.metric) or state.seen_series.get(key)
+        if series is not None and not series.points:
+            series = None  # an empty series supplies nothing; another source still may
+        series = series or resolve_segment_series(state, pick.metric)
         campaign = resolve_campaign_metric(state, pick.metric)
         analysis = resolve_analysis_metric(state, pick.metric)
         if key not in snapshot_values and series is None and campaign is None and analysis is None:
             key = _METRIC_ALIASES.get(key, key)
-        if key in snapshot_values and snapshot_values[key][0] is not None:
+        if key in snapshot_values:
             value, change_pct = snapshot_values[key]
             resolved.append(
                 {
@@ -154,12 +187,11 @@ def resolve_metrics(
                     "currency": snapshot.currency if snapshot else None,
                 }
             )
-        elif series is not None and not series.points:
-            missing.append(pick.metric)
         elif series is not None:
+            name = series.metric
             resolved.append(
                 {
-                    "metric": series.metric,
+                    "metric": f"{name} — {series.segment}" if series.segment else name,
                     "series": series.model_dump(mode="json", exclude_none=True),
                     "note": pick.note,
                 }
@@ -181,8 +213,8 @@ async def enrich_metrics(
     if not metrics:
         raise PresentationRefused(
             "None of those picks names a measure a tool returned this session (a "
-            "snapshot figure, a queried series, a campaign, or an analysis figure). Read "
-            "the figures first (get_business_snapshot, query_metrics, "
+            "snapshot figure, a queried series with its segment if any, a campaign, or an "
+            "analysis figure). Read the figures first (get_business_snapshot, query_metrics, "
             "get_campaign_performance), then name each pick as the tool spelled it, or "
             "as a campaign id plus one measure ('<campaign_id> spend')."
         )
@@ -195,8 +227,19 @@ async def enrich_metrics(
 
 
 def _snapshot_period(payload: dict[str, Any], state: MerchantSessionState) -> None:
-    if state.latest_snapshot is not None and not payload.get("period"):
-        payload["period"] = state.latest_snapshot.period
+    """A card with a tile read from the snapshot is labelled with the snapshot's period,
+    whatever the call said; a card of other tiles keeps the call's period and takes the
+    snapshot's only when it gave none."""
+    snapshot = state.latest_snapshot
+    if snapshot is None:
+        return
+    from_snapshot = _snapshot_values(state)
+    # The figures are compared too: an analysis figure may carry a snapshot figure's label.
+    if not payload.get("period") or any(
+        from_snapshot.get(tile["metric"]) == (tile.get("value"), tile.get("change_pct"))
+        for tile in payload["metrics"]
+    ):
+        payload["period"] = snapshot.period
 
 
 def partial_metrics(data: dict[str, Any], state: MerchantSessionState) -> dict[str, Any] | None:

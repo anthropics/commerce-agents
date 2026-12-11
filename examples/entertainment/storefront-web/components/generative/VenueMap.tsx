@@ -504,7 +504,7 @@ export default function VenueMap({ payload }: { payload: VenueMapPayload }) {
                       ? "Couldn't hold. Try again"
                       : selectedSoldOut
                         ? `Join waitlist for ${boundedQuantity}`
-                        : `Hold ${boundedQuantity} for 8 min`}
+                        : `Hold ${boundedQuantity} for ${holdMinutes} min`}
                 </button>
               )}
             </span>

@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Scripted stand-ins for the two model-client contracts, plus a memory store that counts
-its reads. ``FakeClient`` plays back ``messages.stream`` and ``FakeCreateClient`` plays back
-``messages.create``; both record each request's kwargs in ``calls`` and raise once the
-script runs out, so a looping agent fails a test instead of hanging it."""
+its reads. ``FakeClient`` plays back ``messages.stream`` (plain or beta namespace) and
+``FakeCreateClient`` plays back ``messages.create``; both record each request's kwargs in
+``calls`` and raise once the script runs out, so a looping agent fails a test instead of
+hanging it."""
 
 from __future__ import annotations
 
@@ -70,11 +71,22 @@ def tool_calls_message(*calls: tuple[Any, ...]) -> SimpleNamespace:
 
 
 def create_response(*blocks: FakeBlock, stop_reason: str = "tool_use") -> SimpleNamespace:
-    """What ``messages.create`` returns: the blocks, a stop reason, and usage."""
+    """What ``messages.create`` returns, or a stream's final message with these blocks:
+    the blocks, a stop reason, and usage."""
     return SimpleNamespace(content=list(blocks), stop_reason=stop_reason, usage=_usage())
 
 
-# -- messages.stream -----------------------------------------------------------------------
+def cleared_tool_results(final: SimpleNamespace, tool_uses: int, tokens: int) -> SimpleNamespace:
+    """``final`` with the report the server attaches when it cleared old tool results from
+    its copy of the conversation (``clear_tool_results_above_tokens``)."""
+    edit = SimpleNamespace(
+        type="clear_tool_uses_20250919", cleared_tool_uses=tool_uses, cleared_input_tokens=tokens
+    )
+    final.context_management = SimpleNamespace(applied_edits=[edit])
+    return final
+
+
+# -- beta.messages.stream ------------------------------------------------------------------
 
 # Scripted input_json_delta pieces per content-block index.
 Chunks = dict[int, list[str | BaseException]]
@@ -117,6 +129,8 @@ class FakeStream:
                             raise piece
                         delta = SimpleNamespace(type="input_json_delta", partial_json=piece)
                         yield SimpleNamespace(type="content_block_delta", index=index, delta=delta)
+                if self._final.stop_reason == "max_tokens" and block is self._final.content[-1]:
+                    break  # the API sends no stop event for the block the limit cut off
                 yield SimpleNamespace(type="content_block_stop", index=index)
             if usage is not None:
                 yield SimpleNamespace(type="message_delta", usage=usage)
@@ -128,14 +142,16 @@ class FakeStream:
 
 
 class FakeClient:
-    """Plays back one scripted final message per ``messages.stream`` call. ``chunks``
-    applies to the first call only."""
+    """Plays back one scripted final message per ``messages.stream`` call, on the plain
+    or the beta namespace alike (one recorder behind both). ``chunks`` applies to the
+    first call only."""
 
     def __init__(self, responses: Iterable[SimpleNamespace], chunks: Chunks | None = None) -> None:
         self.calls: list[dict[str, Any]] = []
         self._responses = list(responses)
         self._chunks = chunks
         self.messages = SimpleNamespace(stream=self._stream)
+        self.beta = SimpleNamespace(messages=self.messages)
 
     def _stream(self, **kwargs: Any) -> FakeStream:
         self.calls.append(kwargs)

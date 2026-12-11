@@ -124,7 +124,9 @@ def test_runtime_binds_the_injected_client_and_the_configured_model(
         client=client,
     )
     assert agent.client is client
-    assert callable(agent.client.messages.stream) and callable(agent.client.messages.create)
+    assert callable(agent.client.messages.stream)
+    assert callable(agent.client.beta.messages.stream)
+    assert callable(agent.client.messages.create)
     assert endpoint in str(client.base_url)
     assert agent.config.model == model
 

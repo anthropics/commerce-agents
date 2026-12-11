@@ -92,9 +92,11 @@ def make_options(
         # With file mentions off, this sends user text to the model as written.
         verbatim_prompts=True,
         model=config.model,
+        # The same effort the Messages API runtime sends; None leaves the CLI's default.
+        effort=config.thinking_effort,
         max_turns=max_turns,
         permission_mode="dontAsk",
-        hooks=close_on_presentation_hook(toolset, config.close_on_presentation),
+        hooks=close_on_presentation_hook(toolset, config.closes_on_presentation),
     )
     return options, toolset
 

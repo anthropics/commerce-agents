@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Consistency checks over the things the repo keeps in more than one place: skills,
-example fixtures, the verification scripts' vertical tables, package pins, and the
-Managed Agent material derived by hand from the libraries. Exit 1 on any problem.
+example fixtures, the verification scripts' vertical tables, package pins, the web
+lockfile's registry, and the Managed Agent material derived by hand from the libraries.
+Exit 1 on any problem.
 
     python scripts/check.py
 """
@@ -618,6 +619,21 @@ def check_package_versions() -> None:
         ok(f"{len(PACKAGE_DIRS)} packages at {version}; {len(edges)} sibling pins exact")
 
 
+NPM_REGISTRY = "https://registry.npmjs.org/"
+
+
+def check_web_lockfile() -> None:
+    """Every package in the workspace lockfile resolves from the public npm registry,
+    even when the machine that regenerated it defaults to another."""
+    print("examples/package-lock.json")
+    packages = load_json(REPO_ROOT / "examples" / "package-lock.json").get("packages", {})
+    resolved = [e["resolved"] for e in packages.values() if "resolved" in e and not e.get("link")]
+    if stray := [url for url in resolved if not url.startswith(NPM_REGISTRY)]:
+        problem(f"package-lock.json: {len(stray)} resolved URL(s) off {NPM_REGISTRY}: {stray[0]}")
+    else:
+        ok(f"{len(resolved)} resolved URLs, all on {NPM_REGISTRY}")
+
+
 def check_manifests() -> None:
     print("plugin marketplace and Managed Agent manifests")
     marketplace = REPO_ROOT / ".claude-plugin" / "marketplace.json"
@@ -641,6 +657,16 @@ def check_manifests() -> None:
             problem(f"{manifest.relative_to(REPO_ROOT)}: {error}")
         else:
             ok(f"{manifest.relative_to(REPO_ROOT)} resolves to a /v1/agents body")
+        # The hosted agent runs the same model at the same effort as the other two paths.
+        config = role.managed_config()
+        declared = yaml.safe_load(manifest.read_text(encoding="utf-8")).get("model")
+        expected = {"id": config.model, "effort": config.thinking_effort}
+        if declared != expected:
+            problem(
+                f"{manifest.relative_to(REPO_ROOT)}: model is {declared}, config says {expected}"
+            )
+        else:
+            ok(f"{manifest.relative_to(REPO_ROOT)} model and effort match the role config")
 
 
 # ---------------------------------------------------------------------------
@@ -771,6 +797,7 @@ CHECKS = (
     check_merchant_fixtures,
     check_verification_wiring,
     check_package_versions,
+    check_web_lockfile,
     check_manifests,
     check_managed_system_prompts,
     check_managed_readme_tool_lists,
@@ -779,6 +806,8 @@ CHECKS = (
 
 
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     for check in CHECKS:
         check()
         print()

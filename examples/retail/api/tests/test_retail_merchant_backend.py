@@ -4,6 +4,7 @@
 import pytest
 
 from merchant_agent import (
+    GuardrailViolation,
     InventoryActionItem,
     ListingFilters,
     MerchantAgentConfig,
@@ -85,6 +86,25 @@ async def test_order_issues_load_from_the_messages_fixture(merchant, operator_se
     kinds = {issue.kind for issue in issues}
     assert "return_spike" in kinds
     assert any(issue.listing_id == "AR-1804" for issue in issues)
+
+
+async def test_a_pause_applies_after_a_restock_moved_the_status(
+    merchant, backend, operator_session
+):
+    async def stage(**item):
+        return await merchant.stage_inventory_action(
+            operator_session, [InventoryActionItem(listing_id="AR-1002", **item)]
+        )
+
+    restock = await stage(action="restock", quantity=5)
+    pause, activate = await stage(action="pause"), await stage(action="activate")
+    await merchant.apply_change(operator_session, restock.change_id)
+    await merchant.apply_change(operator_session, pause.change_id)
+    assert (await merchant.get_listing(operator_session, "AR-1002")).status == "paused"
+    assert not backend.product("AR-1002").in_stock
+    # A status an operator has since set is still a moved value.
+    with pytest.raises(GuardrailViolation, match="the live status has changed"):
+        await merchant.apply_change(operator_session, activate.change_id)
 
 
 async def test_applied_restock_is_visible_to_the_storefront(merchant, backend, operator_session):
@@ -351,3 +371,14 @@ async def test_a_price_below_the_reported_floor_is_refused(merchant, operator_se
             operator_session,
             [PriceUpdateItem(listing_id="AR-1902-KING", new_price=context.min_price - 1)],
         )
+
+
+async def test_filters_apply_to_every_match_of_a_query(merchant, operator_session):
+    every = await merchant.search_listings(operator_session, "acme", ListingFilters(), limit=100)
+    assert len(every) > 8
+    cut = min(listing.stock for listing in every[8:] if listing.stock is not None)
+    expected = {e.listing_id for e in every if e.stock is not None and e.stock <= cut}
+    found = await merchant.search_listings(
+        operator_session, "acme", ListingFilters(max_stock=cut), limit=len(expected)
+    )
+    assert {listing.listing_id for listing in found} == expected

@@ -42,15 +42,7 @@ ROLES = {
     "shopping": Prompting(
         shopping_prompt.build_static_system,
         shopping_registry.build_tools,
-        (
-            "policy_grounding_gate",
-            "policy_intent_terms",
-            "order_grounding_gate",
-            "catalog_grounding_gate",
-            "product_id_patterns",
-            "max_quantity_per_item",
-            "max_cart_lines",
-        ),
+        ("max_quantity_per_item", "max_cart_lines"),
         "present_products",
         shopping_enrichment.PRESENTATION_COMPONENTS,
         {"enable_disclosures": True},
@@ -61,14 +53,7 @@ ROLES = {
     "merchant": Prompting(
         merchant_prompt.build_static_system,
         merchant_registry.build_tools,
-        (
-            "metrics_grounding_gate",
-            "metrics_intent_terms",
-            "queue_grounding_gate",
-            "staging_followthrough_gate",
-            "max_price_delta_pct",
-            "protected_fields",
-        ),
+        ("max_price_delta_pct", "protected_fields"),
         "present_digest",
         merchant_enrichment.PRESENTATION_COMPONENTS,
         {},
@@ -85,20 +70,9 @@ SILENT_SETTINGS: dict[str, Any] = {
     "eager_tool_dispatch": False,
     "rolling_conversation_cache": False,
     "eager_partial_frames": True,
-    "close_on_presentation": False,
-    "compact_history_above_tokens": 0,
     "thinking_effort": "medium",
-    "policy_grounding_gate": False,
-    "policy_intent_terms": ("overage", "roaming"),
-    "order_grounding_gate": False,
-    "catalog_grounding_gate": False,
-    "product_id_patterns": (),
     "max_quantity_per_item": 3,
     "max_cart_lines": 5,
-    "metrics_grounding_gate": False,
-    "metrics_intent_terms": ("occupancy", "pacing"),
-    "queue_grounding_gate": False,
-    "staging_followthrough_gate": False,
     "max_price_delta_pct": 1.0,
     "protected_fields": ("listing_id", "currency", "cost"),
 }
@@ -154,8 +128,6 @@ def test_loop_and_memory_settings_leave_the_bytes_unchanged(prompting, config, s
         "eager_tool_dispatch",
         "rolling_conversation_cache",
         "eager_partial_frames",
-        "close_on_presentation",
-        "compact_history_above_tokens",
         *prompting.loop_settings,
     )
     for name in silent:
@@ -217,8 +189,9 @@ def test_every_tool_but_the_presentation_tools_takes_the_status_line_first(
         assert next(iter(schema["properties"])) == STATUS_FIELD, tool["name"]
         assert STATUS_FIELD not in schema.get("required", []), tool["name"]
         status = schema["properties"][STATUS_FIELD]
-        assert status["type"] == "string" and status["maxLength"] == STATUS_MAX_CHARS
-        assert f"the {prompting.speaker} sees" in status["description"]
+        assert status == {"type": "string", "maxLength": STATUS_MAX_CHARS}, tool["name"]
+    # The field is bare; the prompt describes it once, for the role's reader.
+    assert f"the {prompting.speaker} sees" in prompting.static_system(everything, skills)
 
 
 def test_the_extraction_prompt_is_the_template_rendered_for_the_roles_speaker(prompting):

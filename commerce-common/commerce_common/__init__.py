@@ -8,7 +8,7 @@
 ``fencing``           ``Fence``, chip and display-text hygiene
 ``memory``            ``MemoryStore``, the write filter, extraction, ``MemoryRuntime``
 ``skills``            ``SkillRegistry``
-``prompt_assembly``   cache breakpoints: system block, tool array, rolling conversation
+``prompt_assembly``   cache breakpoints (system block, tool array, rolling conversation), the context message
 ``grounding``         ``GroundingRule`` and the lexicon matchers
 ``presentation``      ``PresentationComponent``, ``PresentationExtension``, the runner
 ``delegation``        ``DelegateExtension``
