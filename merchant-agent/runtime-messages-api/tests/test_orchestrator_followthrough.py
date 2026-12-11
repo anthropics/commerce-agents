@@ -17,6 +17,7 @@ from commerce_common.testing import (
     tool_calls_message,
     tool_use_message,
 )
+from merchant_agent import MerchantAgentConfig
 from merchant_agent.gates import STAGING_FOLLOWTHROUGH_REMINDER
 from merchant_agent_runtime import MerchantAgent
 
@@ -54,10 +55,9 @@ def reminder_messages(messages: list) -> list:
 def make_agent(backend, skills):
     def _make(responses: list[SimpleNamespace], **config_updates: Any) -> MerchantAgent:
         client = FakeClient(responses)
-        agent = MerchantAgent(backend=backend, skills=skills, client=client)
-        if config_updates:
-            agent.config = agent.config.model_copy(update=config_updates)
-        return agent
+        # The reminder and the round that closes on its chips are the earlier models' loop.
+        config = MerchantAgentConfig(model="claude-opus-5", **config_updates)
+        return MerchantAgent(backend=backend, skills=skills, client=client, config=config)
 
     return _make
 
@@ -200,6 +200,8 @@ async def test_a_change_turn_that_reaches_its_chips_unstaged_is_reminded_before_
     make_agent, session, state
 ):
     chips = ("present_suggestions", {"suggestions": ["Stage $26 on L-201"]})
+    closing = tool_calls_message(chips)
+    closing.content.insert(0, text_block("Staged; approve it on the preview card."))
     agent = make_agent(
         [
             tool_use_message("search_listings", {"query": "ocean storage"}),
@@ -207,7 +209,7 @@ async def test_a_change_turn_that_reaches_its_chips_unstaged_is_reminded_before_
             tool_use_message(
                 "stage_price_update", {"items": [{"listing_id": "L-201", "new_price": 26.0}]}
             ),
-            tool_calls_message(chips),
+            closing,
         ]
     )
     assert agent.config.close_on_presentation

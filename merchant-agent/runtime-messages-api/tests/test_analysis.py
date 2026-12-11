@@ -224,7 +224,7 @@ def test_code_execution_substrate_is_config_gated(backend):
 
 
 async def test_runner_fetches_computes_and_submits(sql_backend_cls, session, state):
-    config = analysis_config()
+    config = analysis_config(clear_tool_results_above_tokens=50_000)
     backend = sql_backend_cls(config)
     client = FakeCreateClient(
         [
@@ -247,6 +247,8 @@ async def test_runner_fetches_computes_and_submits(sql_backend_cls, session, sta
     assert result.headline == SUBMISSION["headline"]
     first_request = client.calls[0]
     assert "daily_metrics(date" in first_request["messages"][0]["content"]
+    # The delegate's short conversation never asks the server to clear its tool results.
+    assert "context_management" not in first_request and "betas" not in first_request
     assert "sales:kids-room" in state.seen_series
     assert backend.queries == ["SELECT category, sum(sales) FROM daily_metrics GROUP BY 1"]
     tool_results = client.calls[1]["messages"][-1]["content"]
@@ -402,6 +404,39 @@ async def test_runner_gives_up_without_a_submission(config, backend, session, st
     runner = AnalysisRunner(client=client, backend=backend, config=config)
     with pytest.raises(ValueError, match="without a submission"):
         await runner.run(make_context(backend, config, session, state), {"question": "q"})
+
+
+async def test_a_submission_cut_off_by_the_token_limit_is_not_accepted(backend, session, state):
+    config = analysis_config()
+    cut = {"question": "q", "headline": "Sales fell"}
+    client = FakeCreateClient(
+        [
+            create_response(tool_use_block(SUBMIT_ANALYSIS_TOOL, cut), stop_reason="max_tokens"),
+            create_response(tool_use_block(SUBMIT_ANALYSIS_TOOL, SUBMISSION)),
+        ]
+    )
+    runner = AnalysisRunner(client=client, backend=backend, config=config)
+    result = await runner.run(make_context(backend, config, session, state), {"question": "q"})
+    assert result.headline == SUBMISSION["headline"]
+
+
+async def test_the_thinking_fields_follow_the_analysis_model(backend, session, state):
+    config = analysis_config(analysis_model="claude-haiku-4-5", thinking_effort=None)
+    client = FakeCreateClient([create_response(tool_use_block(SUBMIT_ANALYSIS_TOOL, SUBMISSION))])
+    runner = AnalysisRunner(client=client, backend=backend, config=config)
+    await runner.run(make_context(backend, config, session, state), {"question": "q"})
+    assert client.calls[0]["model"] == "claude-haiku-4-5"
+    assert client.calls[0]["thinking"] == {"type": "disabled"}
+
+
+async def test_the_analysis_model_does_not_inherit_a_thinking_mode_it_may_not_accept(
+    backend, session, state
+):
+    config = analysis_config(analysis_model="claude-opus-5-5", thinking_mode="between_tools")
+    client = FakeCreateClient([create_response(tool_use_block(SUBMIT_ANALYSIS_TOOL, SUBMISSION))])
+    runner = AnalysisRunner(client=client, backend=backend, config=config)
+    await runner.run(make_context(backend, config, session, state), {"question": "q"})
+    assert client.calls[0]["thinking"] == {"type": "adaptive"}
 
 
 async def test_runner_lets_the_delegate_fix_an_invalid_submission(config, backend, session, state):

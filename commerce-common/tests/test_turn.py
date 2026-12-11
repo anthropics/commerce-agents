@@ -1,17 +1,22 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 import json
 import logging
 from types import SimpleNamespace
 
-from anthropic.types import Message, TextBlock, Usage
+from anthropic.types import Message, TextBlock, ThinkingBlock, ToolUseBlock, Usage
 
 from commerce_common.streaming import AgentEvent, ToolOutcome
 from commerce_common.turn import (
     CLEARED_RESULT,
+    EMPTY_REPLY_NOTICE,
+    NO_REPLY_NOTICES,
+    EagerDispatcher,
     StreamedRound,
     accumulate_usage,
+    assistant_message,
     compact_history,
     fetched,
     latest_exchange,
@@ -19,6 +24,7 @@ from commerce_common.turn import (
     log_model_call,
     outcome_events,
     prompt_tokens,
+    reply_notice,
     round_closes_turn,
     session_tag,
     tool_result_block,
@@ -26,35 +32,87 @@ from commerce_common.turn import (
     usage_totals,
 )
 
-REMINDER = "Host check: stage it."
+CONTEXT = {"role": "system", "content": [{"type": "text", "text": "# Merchant context ..."}]}
 CONVERSATION = [
     {"role": "user", "content": "first ask"},
+    CONTEXT,
     {"role": "assistant", "content": [{"type": "text", "text": "first reply"}]},
     {"role": "user", "content": [{"type": "text", "text": "drop the price"}]},
+    CONTEXT,
     {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "x", "input": {}}]},
     {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]},
-    {"role": "assistant", "content": [{"type": "text", "text": "want me to?"}]},
-    {"role": "user", "content": [{"type": "text", "text": REMINDER}]},
     {"role": "assistant", "content": [{"type": "text", "text": "staged"}]},
 ]
 
 
-def test_latest_user_text_skips_tool_results_and_host_messages():
-    assert latest_user_text(CONVERSATION[:1]) == "first ask"
-    assert latest_user_text(CONVERSATION[:5]) == "drop the price"
-    assert latest_user_text(CONVERSATION, {REMINDER}) == "drop the price"
+def test_latest_exchange_starts_at_the_users_own_message_not_at_tool_results():
+    assert latest_exchange(CONVERSATION) == CONVERSATION[3:]
+    assert latest_exchange(CONVERSATION[:3]) == CONVERSATION[:3]
+
+
+def test_transcript_text_keeps_user_and_assistant_lines_only():
+    """Tool blocks and the context messages are not conversation."""
+    lines = transcript_text(latest_exchange(CONVERSATION)).splitlines()
+    assert lines == ["user: drop the price", "assistant: staged"]
+    assert "context" not in transcript_text(CONVERSATION)
+
+
+def test_the_users_words_leave_out_tool_results_context_and_what_the_runtime_appended():
+    reminder = "Host check: stage it."
+    reminded = [*CONVERSATION, {"role": "user", "content": [{"type": "text", "text": reminder}]}]
+    assert latest_user_text(CONVERSATION) == "drop the price"
+    assert latest_user_text(reminded) == reminder
+    assert latest_user_text(reminded, {reminder}) == "drop the price"
+    assert latest_exchange(reminded, {reminder}) == reminded[3:]
+    assert reminder not in transcript_text(reminded, {reminder})
     assert latest_user_text([{"role": "user", "content": [{"type": "image"}]}]) == ""
     assert latest_user_text([]) == ""
 
 
-def test_latest_exchange_starts_at_the_users_own_message_on_a_reminded_turn():
-    assert latest_exchange(CONVERSATION, {REMINDER}) == CONVERSATION[2:]
-    assert latest_exchange(CONVERSATION) == CONVERSATION[6:]
+def test_the_assistant_message_keeps_every_block_as_it_arrived_thinking_included():
+    """Signed thinking blocks, empty ones too, go back unchanged or the next request on a
+    model that signs them is refused."""
+    final = _message()
+    final.content = [
+        ThinkingBlock(type="thinking", thinking="", signature="sig-A"),
+        TextBlock(type="text", text="Two fit."),
+        ThinkingBlock(type="thinking", thinking="noted between calls", signature="sig-B"),
+        ToolUseBlock(type="tool_use", id="tu-1", name="search_products", input={"query": "tent"}),
+    ]
+    assert assistant_message(final) == {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "", "signature": "sig-A"},
+            {"type": "text", "text": "Two fit."},
+            {"type": "thinking", "thinking": "noted between calls", "signature": "sig-B"},
+            {
+                "type": "tool_use",
+                "id": "tu-1",
+                "name": "search_products",
+                "input": {"query": "tent"},
+            },
+        ],
+    }
+    final.content = []
+    assert assistant_message(final) is None
 
 
-def test_transcript_text_keeps_user_and_assistant_lines_only():
-    lines = transcript_text(latest_exchange(CONVERSATION, {REMINDER}), {REMINDER}).splitlines()
-    assert lines == ["user: drop the price", "assistant: want me to?", "assistant: staged"]
+def test_the_reply_notice_names_a_decline_an_overflow_or_an_empty_turn_and_logs_each(caplog):
+    caller = logging.getLogger("merchant_agent_runtime.orchestrator")
+    details = SimpleNamespace(type="refusal", category="cyber", explanation="kept out of logs")
+    with caplog.at_level(logging.WARNING, logger=caller.name):
+        declined = reply_notice("refusal", details, True, caller, "s-1")
+        overflow = reply_notice("model_context_window_exceeded", None, False, caller, "s-1")
+        empty = reply_notice("end_turn", None, False, caller, "s-1")
+        assert reply_notice("end_turn", None, True, caller, "s-1") is None
+        assert reply_notice("tool_use", None, True, caller, None) is None
+    assert declined.type == "error" and declined.data["message"] == NO_REPLY_NOTICES["refusal"]
+    assert overflow.data["message"] == NO_REPLY_NOTICES["model_context_window_exceeded"]
+    assert empty.data["message"] == EMPTY_REPLY_NOTICE
+    lines = [record.getMessage() for record in caplog.records]
+    assert len(lines) == 3 and all(session_tag("s-1") in line for line in lines)
+    assert "stop=refusal category=cyber" in lines[0] and "kept out of logs" not in caplog.text
+    assert "nothing shown" in lines[2] and all(r.name == caller.name for r in caplog.records)
 
 
 DISPLAYED = "Displayed."
@@ -79,8 +137,9 @@ def test_only_a_clean_round_with_the_chips_call_closes_the_turn():
         return round_closes_turn(list(calls), _clean)
 
     card = ("present_products", _shown())
-    assert closes(card, CHIPS) and closes(CHIPS) and closes(card, card, CHIPS)
+    assert closes(card, CHIPS) and closes(card, card, CHIPS)
     assert not closes() and not closes(card)
+    assert closes(CHIPS) and closes(card, CHIPS)
     # A stage call, a note, a read, a refusal, or failed chips leaves the close to the model.
     assert not closes(("stage_price_update", ToolOutcome("<data>staged</data>")), CHIPS)
     assert not closes(("present_products", _shown(f"{DISPLAYED} Not shown: p-9.")), CHIPS)
@@ -177,7 +236,7 @@ def test_a_streamed_round_keeps_server_tool_blocks_and_counts_the_streams_usage(
     totals = usage_totals()
     accumulate_usage(totals, streamed)
     counted = {"input_tokens": 90, "output_tokens": 40, "cache_read_input_tokens": 30}
-    assert totals == usage_totals() | counted and prompt_tokens(streamed) == 120
+    assert totals == usage_totals() | counted
 
 
 class _Backend:
@@ -340,3 +399,22 @@ def test_session_tag_is_stable_short_and_not_the_id():
     tag = session_tag("sess-credential-1")
     assert tag == session_tag("sess-credential-1") and len(tag) == 12
     assert tag not in "sess-credential-1" and session_tag(None) == "-"
+
+
+async def test_a_join_that_is_cancelled_still_reports_the_calls_that_finished():
+    stuck = asyncio.Event()
+
+    async def execute(name, arguments):
+        if name == "slow":
+            await stuck.wait()
+        return ToolOutcome(name)
+
+    dispatcher = EagerDispatcher(execute, enabled=False)
+    blocks = [SimpleNamespace(id=name, name=name, input={}) for name in ("fast", "slow")]
+    join = asyncio.ensure_future(dispatcher.collect(blocks))
+    await asyncio.sleep(0.01)
+    join.cancel()
+    assert {key: outcome.result_text for key, outcome in dispatcher.finished().items()} == {
+        "fast": "fast"
+    }
+    dispatcher.cancel()

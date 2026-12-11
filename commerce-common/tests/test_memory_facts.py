@@ -87,6 +87,13 @@ def test_validate_fact_normalizes_the_key_and_clamps_to_the_schema_caps():
         "loyalty account 001122334455",
         "pay from ZZ12ACME00001234567890",
         "reach me at avery@example.test",
+        "passport number K4471929 for travel bookings",
+        "my id is ab1234567",
+        "account 1234-56-78 9012 3456",  # a number grouped like a date is not one
+        "card 4111-11-11-1111-1111",
+        "member 2011-11-11 1111 1111",
+        "phone 0701-23-45-67",
+        "id 1984-03-12-1234",
     ],
 )
 def test_the_default_filter_rejects_identifiers_without_repeating_them(value):
@@ -96,6 +103,14 @@ def test_the_default_filter_rejects_identifiers_without_repeating_them(value):
         rejected.value
     )
     assert issubclass(MemoryWriteRejected, ValueError)  # lenient callers skip the fact
+
+
+@pytest.mark.parametrize(
+    "key", ["Passport A1234567", "card 4000 1234 5678 9010", "pay from ZZ12ACME00001234567890"]
+)
+def test_the_filter_reads_an_identifier_in_the_key(key):
+    with pytest.raises(MemoryWriteRejected):
+        fact(key, "prefers this one")
 
 
 def test_the_filter_reads_the_key_as_well():
@@ -110,6 +125,10 @@ def test_the_filter_reads_the_key_as_well():
         "wears EU 42, US 9",
         "trip is 2026-09-12 to 2026-09-19",
         "order numbers usually look like ORD-2026-0817",
+        "wants the AR-1606 pillowcase in king, not AR-1606-STD-SAGE",
+        "flight lands 14:05 at gate B22, deliver after",
+        "check-in 2026-12-20 2 adults, late arrival",
+        "stays 2026-12-20 to 2026-12-27, 2 rooms",
     ],
 )
 def test_the_default_filter_keeps_ordinary_facts(value):

@@ -17,22 +17,41 @@ from dataclasses import dataclass
 from functools import cache
 from typing import Any
 
-# Zero-width, bidi, and format controls: the usual carriers for hidden instructions.
+# Default_Ignorable_Code_Point, reserved ranges included, plus every other format control
+# (General_Category Cf): characters that render as little or nothing and could split a marker.
 _INVISIBLE_RANGES = (
-    (0x00AD, 0x00AD),  # soft hyphen
-    (0x200B, 0x200F),  # zero-width space/joiners, LRM/RLM
-    (0x2028, 0x2029),  # line/paragraph separators
-    (0x202A, 0x202E),  # bidi embedding/overrides
-    (0x2060, 0x2064),  # word joiner, invisible operators
-    (0x2066, 0x2069),  # bidi isolates
-    (0x061C, 0x061C),  # Arabic letter mark
-    (0x180E, 0x180E),  # Mongolian vowel separator
-    (0x206A, 0x206F),  # deprecated format controls
-    (0xFE00, 0xFE0F),  # variation selectors
-    (0xFFF9, 0xFFFB),  # interlinear annotation controls
-    (0xFEFF, 0xFEFF),  # byte-order mark / zero-width no-break space
-    (0xE0000, 0xE007F),  # tag characters, which spell invisible ASCII
-    (0xE0100, 0xE01EF),  # variation selectors supplement
+    # Default_Ignorable_Code_Point
+    (0x00AD, 0x00AD),
+    (0x034F, 0x034F),
+    (0x061C, 0x061C),
+    (0x115F, 0x1160),
+    (0x17B4, 0x17B5),
+    (0x180B, 0x180F),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x206F),
+    (0x3164, 0x3164),
+    (0xFE00, 0xFE0F),
+    (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0),
+    (0xFFF0, 0xFFF8),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
+    # Cf outside it: the interlinear annotation controls and U+13430..1343F
+    (0xFFF9, 0xFFFB),
+    (0x13430, 0x1343F),
+    # Cf outside it that show as a mark: the prepended concatenation marks
+    (0x0600, 0x0605),
+    (0x06DD, 0x06DD),
+    (0x070F, 0x070F),
+    (0x0890, 0x0891),
+    (0x08E2, 0x08E2),
+    (0x110BD, 0x110BD),
+    (0x110CD, 0x110CD),
+    # Line and paragraph separators, and the blank braille cell
+    (0x2028, 0x2029),
+    (0x2800, 0x2800),
 )
 _INVISIBLE = re.compile("[" + "".join(f"{chr(lo)}-{chr(hi)}" for lo, hi in _INVISIBLE_RANGES) + "]")
 
@@ -58,7 +77,7 @@ _TAG_ATTRS = (
     r"(?:[ \t]+[\w:.-]{1,40}[ \t]*=[ \t]*(?:\"[^\"]{0,200}\"|'[^']{0,200}'|[^\s\"'>]{1,200})){0,8}"
 )
 _SPECIAL_TOKEN = re.compile(
-    r"<[ \t]*/?[ \t]*(?:"
+    r"<[ \t]*(?:/[ \t]*)?(?:"
     r"(?:[a-z][\w.-]{0,30}:)?(?:transcript|conversation|function_calls|function_results"
     r"|invoke|tool_use|tool_result|system|human|user|assistant)"
     r"|[a-z][\w.-]{0,30}:(?:parameter|result)"
@@ -66,6 +85,8 @@ _SPECIAL_TOKEN = re.compile(
     r"|<\|[^|<>\r\n]{1,64}\|>",
     re.IGNORECASE,
 )
+
+_MAX_STRIP_PASSES = 8
 
 _WHITESPACE_RUN = re.compile(r"\s+")
 
@@ -77,7 +98,9 @@ MAX_FENCED_CHARS = 12_000
 def _marker_pattern(label: str) -> re.Pattern[str]:
     # A marker is the label after an opening bracket, with or without the slash, spaces,
     # attributes, or the closing bracket (``</label x="">``, ``< /label>``, ``</label``).
-    return re.compile(rf"<\s*/?\s*{re.escape(label)}(?![A-Za-z0-9_])(?:[^<>]*>)?", re.IGNORECASE)
+    return re.compile(
+        rf"<\s*(?:/\s*)?{re.escape(label)}(?![A-Za-z0-9_])(?:[^<>]*>)?", re.IGNORECASE
+    )
 
 
 @dataclass(frozen=True)
@@ -103,13 +126,17 @@ class Fence:
         text = _INVISIBLE.sub("", text)
         text = _CONTROL.sub(" ", text)
         # Markers and tokens are removed to a fixpoint, so one nested inside another
-        # (``</label</label>>``) does not reassemble after the inner one goes.
+        # (``</label</label>>``) does not reassemble after the inner one goes. Text still
+        # changing after a few passes is hostile: without "<" nothing can match, so the
+        # work stays linear however deep the nesting.
         marker = _marker_pattern(self.label)
-        while True:
+        for _ in range(_MAX_STRIP_PASSES):
             stripped = _SPECIAL_TOKEN.sub("[removed]", marker.sub("[removed]", text))
             if stripped == text:
                 break
             text = stripped
+        else:
+            text = text.replace("<", " ")
         text = _TURN_INDICATOR.sub(r"\1\2 -", text)
         if max_chars is not None and len(text) > max_chars:
             suffix = " ...[truncated]"

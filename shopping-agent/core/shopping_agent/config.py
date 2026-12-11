@@ -15,12 +15,20 @@ from commerce_common.config import BaseAgentConfig, ThinkingEffort
 class ShoppingAgentConfig(BaseAgentConfig):
     assistant_name: str = "the shopping assistant"
     brand_voice: str = "warm, concise, and plain about trade-offs"
-    model: str = "claude-sonnet-5"
+    model: str = "claude-sonnet-5-5"
     thinking_effort: ThinkingEffort | None = "low"
 
-    # -- Capabilities (prompt). `domain_search_notes` is one extra search rule for the
-    # domain (a travel deployment names its date filter); `enable_disclosures` registers
-    # present_disclosure over StorefrontBackend.get_disclosure.
+    # -- Capabilities (prompt). `domain_rules` are the domain's own conduct rules, one
+    # bullet each under "How you work" (a travel deployment names only neighborhoods and
+    # landmarks). The default fits a store with an account context; one without passes ().
+    # `domain_search_notes` is one extra search rule (a travel deployment names its date
+    # filter); `enable_disclosures` registers present_disclosure over
+    # StorefrontBackend.get_disclosure.
+    domain_rules: tuple[str, ...] = (
+        "Account values in the Session context block (plans, contract dates, entitlements, "
+        "eligibility) are computed by the store's systems: report them as given, and do not "
+        "derive or promise an entitlement the context or a tool result does not state.",
+    )
     domain_search_notes: str = ""
     enable_disclosures: bool = False
 
@@ -38,10 +46,10 @@ class ShoppingAgentConfig(BaseAgentConfig):
     max_quantity_per_item: int = Field(default=24, ge=1)
     max_cart_lines: int = Field(default=100, ge=1)
 
-    # -- Grounding gates (the runtimes read them): each forces one read on a turn's first
-    # iteration when the message matches. Deployments extend the lexicons with their
-    # domain's vocabulary. The id patterns cap at four digits so five-digit order ids
-    # ground through orders; "delivered" is absent from the order terms because it
+    # -- Grounding gates (the runtimes read them; earlier models only): each forces one read
+    # on a turn's first iteration when the message matches. Deployments extend the lexicons
+    # with their domain's vocabulary. The id patterns cap at four digits so five-digit order
+    # ids ground through orders; "delivered" is absent from the order terms because it
     # occurs in ordinary shopping phrasing.
     policy_grounding_gate: bool = True
     policy_intent_terms: tuple[str, ...] = (
@@ -120,6 +128,9 @@ class ShoppingAgentConfig(BaseAgentConfig):
         r"\b[A-Z]{2,4}-\d{3,4}\b",
         r"\b[A-Z]{2,4}-[A-Z]{2,6}-\d{2,4}(?:-[A-Z0-9]{2,6})?\b",
     )
+    # A prefetching host reads at most this many unseen product ids from one message; the
+    # cart gates still hold a write on any id no read returned.
+    max_grounded_product_ids: int = Field(default=3, ge=1)
 
     def absent_tools(self) -> frozenset[str]:
         """Names `build_tools` leaves out for the systems switched off above."""

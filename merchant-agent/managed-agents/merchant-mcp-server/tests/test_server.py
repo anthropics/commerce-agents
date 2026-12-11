@@ -64,6 +64,20 @@ async def test_held_calls_are_plain_results_and_the_default_config_applies_on_th
         assert again.isError and "not staged" in result_text(again)
 
 
+async def test_a_malformed_argument_reaches_the_executor_and_is_answered_by_field():
+    async with create_connected_server_and_client_session(server()) as client:
+        calls = {
+            "search_listings": ({"query": "ocean wall decals", "filters": "in stock"}, "filters"),
+            "stage_price_update": ({"items": f"{DECALS} to 26"}, "items"),
+            "stage_campaign": ({"name": "Spring", "budget": "generous"}, "budget"),
+        }
+        for name, (arguments, field) in calls.items():
+            result = await client.call_tool(name, arguments)
+            assert result.isError, name
+            assert f"{name} arguments were invalid — {field}: " in result_text(result), name
+            assert "validation error" not in result_text(result), name
+
+
 async def test_provenance_is_scoped_to_the_connection_and_the_queue_is_shared():
     shared = server()
     async with create_connected_server_and_client_session(shared) as first:

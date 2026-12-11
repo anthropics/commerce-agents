@@ -4,9 +4,13 @@
 """The merchant agent's turn loop on the Messages API: one model call per iteration,
 tools dispatched eagerly as their blocks close while delegate progress lines stream,
 presentation calls rendered while they stream, a rolling cache breakpoint through the
-conversation, a round of clean presentation calls that includes the chips ending the
-turn (``close_on_presentation``), one reminder when a change request would end without
-a staging attempt, and memory extracted once the reply is out.
+conversation, and memory extracted once the reply is out.
+
+On an ``append_only_history`` model the turn's context is a system message in the
+conversation and the reply's text comes last. On an earlier one the context is a second
+system block, a grounding rule can force the first call, a change request that stages
+nothing gets one reminder, the round with the chips ends the turn
+(``close_on_presentation``), and a long conversation is compacted.
 
     agent = MerchantAgent(backend=my_backend, skills_dir=Path("merchant-agent/skills"))
     async for event in agent.stream_turn(messages, session, state):
@@ -37,12 +41,14 @@ from commerce_common.presentation import (
 from commerce_common.prompt_assembly import (
     build_request_messages,
     build_system_blocks,
+    context_message,
     with_eager_input,
     with_tool_cache_control,
 )
 from commerce_common.skills import SkillRegistry
 from commerce_common.streaming import AgentEvent, ToolOutcome
 from commerce_common.turn import (
+    TURN_ENDING_STOP_REASONS,
     EagerDispatcher,
     StreamedRound,
     accumulate_usage,
@@ -54,10 +60,13 @@ from commerce_common.turn import (
     latest_exchange,
     latest_user_text,
     log_model_call,
+    messages_api,
     outcome_events,
     prompt_tokens,
+    reply_notice,
     round_closes_turn,
     salvage_round,
+    shows_reply,
     tool_result_block,
     transcript_text,
     usage_totals,
@@ -123,7 +132,8 @@ class MerchantAgent:
         self._partial_ui_tools = partial_ui_tool_names(
             PRESENTATION_COMPONENTS, self.extra_presentation_tools
         )
-        # Built once: the same bytes on every request of this deployment. The registry
+        # Built once: the same bytes on every request of this deployment, which keeps the
+        # prefix cached and the conversation's signed thinking blocks valid. The registry
         # adds the built-in delegate's contract from the config, so only extras pass here;
         # the presentation tools that render while they stream ask the API for their
         # input as it is generated.
@@ -140,9 +150,9 @@ class MerchantAgent:
         state: MerchantSessionState | None = None,
     ) -> AsyncIterator[AgentEvent]:
         """Run one turn. ``messages`` ends with the operator's message and is extended
-        in place with the turn's assistant messages, tool results, and any reminder, so
-        the host stores it as is; ``state`` carries the session's provenance and comes
-        back on every turn."""
+        in place with the turn's context message or reminder, assistant messages, and tool
+        results, so the host stores it as is; ``state`` carries the session's provenance and
+        comes back on every turn."""
         state = state if state is not None else MerchantSessionState()
         turn_started = time.monotonic()
         usage = usage_totals()
@@ -150,15 +160,17 @@ class MerchantAgent:
             fetched(self.backend.get_merchant_context(session)),
             fetched(self.memory.tier_one(session.merchant_id)),
         )
-        # The second system block, built once per turn: the same bytes across the turn's
-        # rounds, and across turns until the state in it moves (prompt_assembly).
+        # Built once per turn; prompt_assembly says why its place depends on the model.
         context = build_dynamic_context(
             merchant_context=merchant_context,
             memory_facts=list(memory_facts or []),
             now=session.local_now(),
             merchant_context_max_chars=self.config.max_context_chars,
         )
-        system = build_system_blocks(self._static_system, context)
+        append_only = self.config.append_only_history
+        if append_only:
+            messages.append(context_message(context))
+        system = build_system_blocks(self._static_system, None if append_only else context)
         # Delegates post progress lines while their executions are in flight; the loop
         # below drains them into the stream between the tool_call and tool_result events.
         progress: asyncio.Queue[AgentEvent | None] = asyncio.Queue()
@@ -178,7 +190,9 @@ class MerchantAgent:
         forced_tool = first_forced_tool(GROUNDING_RULES, self.config, user_text, state)
         remind = change_requested(self.config, user_text)
         stop_reason: str | None = None
+        stop_details: Any = None
         last_prompt = 0
+        replied = False
 
         def reminder() -> dict[str, Any]:
             # Appended as a persisted message, so the next turn's cache prefix extends
@@ -203,14 +217,16 @@ class MerchantAgent:
                     tool_choice = {"type": "auto"}
 
                 # The marker is skipped on non-auto rounds: tool_choice keys the cached
-                # messages span, so an entry written under a forced round is unreadable
-                # by the auto rounds that follow.
+                # messages span, so an entry written under one is one no auto round reads.
                 request_messages = build_request_messages(
                     messages,
                     rolling_breakpoint=(
                         self.config.rolling_conversation_cache and tool_choice["type"] == "auto"
                     ),
+                    context_messages=append_only,
                 )
+                # `betas` and `context_management` ride along only when the config turns
+                # server-side clearing on; the call then goes through the SDK's beta namespace.
                 request: dict[str, Any] = {
                     "model": self.config.model,
                     "max_tokens": self.config.max_tokens,
@@ -219,6 +235,7 @@ class MerchantAgent:
                     "tool_choice": tool_choice,
                     "messages": request_messages,
                     **self.config.thinking_request_fields(),
+                    **self.config.context_management_request_fields(),
                 }
                 dispatcher = EagerDispatcher(
                     executor.execute, self.config.eager_tool_dispatch and not force_text
@@ -236,10 +253,13 @@ class MerchantAgent:
                 # generator at a yield — all pass through it. Once ``collect`` has joined
                 # every task, cancel is a no-op, so the happy path pays nothing.
                 try:
-                    async with self.client.messages.stream(**cast(Any, request)) as stream:
+                    async with messages_api(self.client, request).stream(
+                        **cast(Any, request)
+                    ) as stream:
                         async for event in streamed.relay(
                             stream, dispatcher, executor.tool_call_event
                         ):
+                            replied = replied or shows_reply(event)
                             yield event
                         final = None if streamed.abandoned else await stream.get_final_message()
                     response = final or streamed
@@ -263,10 +283,22 @@ class MerchantAgent:
                         tool_uses = [block for block in final.content if block.type == "tool_use"]
                         unreadable = set()
                     stop_reason = final.stop_reason if final else "tool_use"
+                    stop_details = getattr(final, "stop_details", None)
                     accumulate_usage(usage, response)
                     last_prompt = prompt_tokens(response)
                     if reply is not None:
                         messages.append(reply)
+                    if stop_reason in TURN_ENDING_STOP_REASONS:
+                        # The turn ends here, but a call eager dispatch already ran keeps
+                        # its real outcome: the host hears it and the transcript records it
+                        # as done, so the next turn does not repeat a finished write. Calls
+                        # that never started are closed as not run when the turn closes.
+                        ran = [block for block in tool_uses if dispatcher.started(block.id)]
+                        for block, outcome in zip(ran, await dispatcher.collect(ran), strict=True):
+                            for event in outcome_events(block.name, block.id, outcome):
+                                replied = replied or shows_reply(event)
+                                yield event
+                        break
                     if turn_attempted_staging(block.name for block in tool_uses):
                         remind = False
                     if not tool_uses or force_text:
@@ -306,11 +338,12 @@ class MerchantAgent:
                         while not progress.empty():
                             progress.get_nowait()
                 finally:
+                    settled = dispatcher.finished()
                     dispatcher.cancel()
                 calls = list(zip(tool_uses, outcomes, strict=True))
-                settled = {block.id: outcome for block, outcome in calls}
                 for block, outcome in calls:
                     for event in outcome_events(block.name, block.id, outcome):
+                        replied = replied or shows_reply(event)
                         yield event
                 messages.append(
                     {
@@ -321,7 +354,7 @@ class MerchantAgent:
                     }
                 )
                 settled = {}
-                if self.config.close_on_presentation and round_closes_turn(
+                if self.config.closes_on_presentation and round_closes_turn(
                     ((block.name, outcome) for block, outcome in calls), executor.ends_clean
                 ):
                     # A change request that reaches its chips with nothing staged gets the
@@ -330,14 +363,18 @@ class MerchantAgent:
                         remind = False
                         messages.append(reminder())
                         continue
-                    stop_reason = "end_turn"
-                    break
+                    # Chips with nothing said or shown leave the reply to one more round.
+                    if replied:
+                        stop_reason = "end_turn"
+                        break
         finally:
             close_open_tool_uses(messages, settled)
 
-        cleared = compact_history(
-            messages, last_prompt, self.config.compact_history_above_tokens, session.session_id
-        )
+        notice = reply_notice(stop_reason, stop_details, replied, logger, session.session_id)
+        if notice is not None:
+            yield notice
+        compact_above = 0 if append_only else self.config.compact_history_above_tokens
+        cleared = compact_history(messages, last_prompt, compact_above, session.session_id)
         yield AgentEvent.turn_complete(stop_reason, usage, elapsed_ms(turn_started), cleared)
 
     async def update_memory(

@@ -17,25 +17,34 @@ from typing import Any
 
 from demo_common.merchant_fixtures import (
     FAMILY_CONTENT_FIELDS,
+    BucketValue,
+    DailyRows,
     alert_counts,
-    apply_campaign_item,
+    apply_campaign,
+    bucket_ratio,
+    bucket_total,
+    daily_series,
     family_pricing_context,
     filter_listings,
     is_browse,
+    listing_field,
+    live_item_value,
     load_campaigns,
     load_issues,
     margin_pct,
-    metric_window,
     named_ids,
     promotion_targets,
     rebase_daily,
     rebase_weeks,
     refuse_outside_range,
+    refuse_reversed_campaign,
     refuse_shared_content,
+    round_money,
     share_content,
     snapshot_of,
     stage_campaign,
     staged_promotion_windows,
+    window_for_period,
 )
 from demo_common.storefront_fixtures import load_json, refresh_family
 from merchant_agent import (
@@ -73,6 +82,58 @@ from .mock_telecom import DATA_DIR, MockTelecom
 _SLOW_MOVER_DAYS_OF_COVER = 120
 _PLAN_CHURN_ALERT_PCT = 1.5
 
+
+def _closing_base(rows: DailyRows) -> float:
+    """A base count reports the bucket's last day rather than a total."""
+    return float(rows[-1]["subscribers"])
+
+
+def _net_adds(rows: DailyRows) -> float:
+    return float(sum(r["gross_adds"] for r in rows) - sum(r["deacts"] for r in rows))
+
+
+def _monthly_churn_pct(rows: DailyRows) -> float | None:
+    """The bucket's deactivations scaled to 30 days, over its average base."""
+    average_base = sum(r["subscribers"] for r in rows) / len(rows)
+    deacts = sum(r["deacts"] for r in rows)
+    return round(deacts / len(rows) * 30 / average_base * 100, 2) if average_base else None
+
+
+def _monthly_arpu(rows: DailyRows) -> float | None:
+    """Recognized service revenue scaled to 30 days, per line of the average base."""
+    average_base = sum(r["subscribers"] for r in rows) / len(rows)
+    revenue = sum(r["revenue"] for r in rows)
+    return round(revenue / len(rows) * 30 / average_base, 2) if average_base else None
+
+
+# Every metric name the daily rows answer, with how its value is read from a bucket; a
+# plan named as the segment reads its own weekly book instead.
+_DAILY_METRIC_VALUES: dict[str, BucketValue] = {
+    "sales": bucket_total("sales"),
+    "storefront_sales": bucket_total("sales"),
+    "orders": bucket_total("orders"),
+    "traffic": bucket_total("traffic"),
+    "conversion": bucket_ratio("orders", "traffic", pct=True),
+    "conversion_rate": bucket_ratio("orders", "traffic", pct=True),
+    "average_order_value": bucket_ratio("sales", "orders"),
+    "aov": bucket_ratio("sales", "orders"),
+    "revenue": bucket_total("revenue"),
+    "service_revenue": bucket_total("revenue"),
+    "subscribers": _closing_base,
+    "base": _closing_base,
+    "active_lines": _closing_base,
+    "gross_adds": bucket_total("gross_adds"),
+    "deacts": bucket_total("deacts"),
+    "deactivations": bucket_total("deacts"),
+    "net_adds": _net_adds,
+    "port_ins": bucket_total("port_ins"),
+    "port_in": bucket_total("port_ins"),
+    "port_outs": bucket_total("port_outs"),
+    "port_out": bucket_total("port_outs"),
+    "churn": _monthly_churn_pct,
+    "churn_rate": _monthly_churn_pct,
+    "arpu": _monthly_arpu,
+}
 _MONEY_METRICS = {
     "sales",
     "storefront_sales",
@@ -357,63 +418,14 @@ class MockTelecomMerchant(MerchantBackend):
                 ],
             )
 
-        current, _, label = metric_window(self._daily, period or "last_30_days")
-        prepaid = segment_cleaned is not None and segment_cleaned.lower() == "prepaid"
-
-        def value_for(rows: list[dict[str, Any]]) -> float:
-            # Ratios are recomputed from the bucket's totals; base counts report the
-            # bucket's closing value.
-            sales = sum(r["sales"] for r in rows)
-            orders = sum(r["orders"] for r in rows)
-            traffic = sum(r["traffic"] for r in rows)
-            revenue = sum(r["revenue"] for r in rows)
-            gross = sum(r["prepaid_gross_adds"] if prepaid else r["gross_adds"] for r in rows)
-            deacts = sum(r["deacts"] for r in rows)
-            closing_base = rows[-1]["subscribers"]
-            avg_base = sum(r["subscribers"] for r in rows) / len(rows)
-            days = len(rows)
-            if cleaned in {"sales", "storefront_sales"}:
-                return round(sales, 2)
-            if cleaned == "orders":
-                return float(orders)
-            if cleaned == "traffic":
-                return float(traffic)
-            if cleaned in {"conversion", "conversion_rate"}:
-                return round(orders / traffic * 100, 2) if traffic else 0.0
-            if cleaned in {"average_order_value", "aov"}:
-                return round(sales / orders, 2) if orders else 0.0
-            if cleaned in {"revenue", "service_revenue"}:
-                return round(revenue, 2)
-            if cleaned in {"subscribers", "base", "active_lines"}:
-                return float(closing_base)
-            if cleaned == "gross_adds":
-                return float(gross)
-            if cleaned in {"deacts", "deactivations"}:
-                return float(deacts)
-            if cleaned == "net_adds":
-                return float(gross - deacts)
-            if cleaned in {"port_ins", "port_in"}:
-                return float(sum(r["port_ins"] for r in rows))
-            if cleaned in {"port_outs", "port_out"}:
-                return float(sum(r["port_outs"] for r in rows))
-            if cleaned in {"churn", "churn_rate"}:
-                # Monthly-equivalent churn: the bucket's deacts scaled to 30 days,
-                # over the bucket's average base.
-                return round(deacts / days * 30 / avg_base * 100, 2) if avg_base else 0.0
-            if cleaned == "arpu":
-                # Monthly-equivalent ARPU from recognized service revenue.
-                return round(revenue / days * 30 / avg_base, 2) if avg_base else 0.0
-            return round(revenue, 2)
-
-        if granularity == "week":
-            points = [
-                MetricPoint(
-                    date=current[start]["date"], value=value_for(current[start : start + 7])
-                )
-                for start in range(0, len(current), 7)
-            ]
-        else:
-            points = [MetricPoint(date=row["date"], value=value_for([row])) for row in current]
+        current, _, label, window_note = window_for_period(self._daily, period, "last_30_days")
+        value_for = _DAILY_METRIC_VALUES.get(cleaned)
+        by_segment = None
+        if (segment_cleaned or "").lower() == "prepaid" and cleaned == "gross_adds":
+            by_segment = bucket_total("prepaid_gross_adds")  # the one series the rows split out
+        points, untracked = daily_series(
+            current, value_for, granularity, segment=segment_cleaned, by_segment=by_segment
+        )
         metric_name = {"churn": "churn_rate", "deactivations": "deacts"}.get(cleaned, cleaned)
         unit = (
             self._currency
@@ -427,8 +439,9 @@ class MockTelecomMerchant(MerchantBackend):
             unit=unit,
             granularity="week" if granularity == "week" else "day",
             period=label,
-            segment="prepaid" if prepaid else segment_cleaned,
+            segment="prepaid" if by_segment else segment_cleaned,
             points=points,
+            note=untracked or window_note,
         )
 
     async def get_campaign_performance(
@@ -460,7 +473,7 @@ class MockTelecomMerchant(MerchantBackend):
                 session_id=session.session_id, user_id="merchant-portal"
             )
             products = await self.storefront.search_products(
-                shopper, query, SearchFilters(), limit=max(limit, 8)
+                shopper, query, SearchFilters(), limit=len(self.storefront.products)
             )
             listings = [listing for p in products if (listing := self._listing(p.product_id))]
         return filter_listings(
@@ -480,6 +493,9 @@ class MockTelecomMerchant(MerchantBackend):
         self, session: MerchantSessionContext, listing_id: str
     ) -> ListingDetails | None:
         del session
+        return self._details(listing_id)
+
+    def _details(self, listing_id: str) -> ListingDetails | None:
         product = self._product(listing_id)
         if product is None:
             return None
@@ -629,6 +645,7 @@ class MockTelecomMerchant(MerchantBackend):
                 unit_cost=unit_cost,
                 margin_pct=margin,
                 min_price=round(unit_cost * 1.15, 2) if unit_cost else None,
+                min_price_basis="cost" if unit_cost else None,
                 max_price=round(product.price * 1.2, 2),
                 max_price_delta_pct=self.config.max_price_delta_pct,
                 max_promotion_discount_pct=self.config.max_promotion_discount_pct,
@@ -663,6 +680,7 @@ class MockTelecomMerchant(MerchantBackend):
             unit_cost=unit_cost,
             margin_pct=margin,
             min_price=round(unit_cost * 1.1, 2) if unit_cost is not None else None,
+            min_price_basis="cost" if unit_cost is not None else None,
             max_price=round(product.price * 1.2, 2),
             max_price_delta_pct=self.config.max_price_delta_pct,
             max_promotion_discount_pct=self.config.max_promotion_discount_pct,
@@ -700,7 +718,7 @@ class MockTelecomMerchant(MerchantBackend):
             ChangeItem(
                 target=listing.listing_id,
                 field=name,
-                before=getattr(listing, name, listing.attributes.get(name)),
+                before=listing_field(listing, name),
                 after=value,
             )
             for name, value in fields.items()
@@ -736,9 +754,10 @@ class MockTelecomMerchant(MerchantBackend):
                 # The executor holds this first; a price lives on the variants.
                 raise ValueError(f"{product.product_id} is priced per variant")
             resolved = product.product_id
+            new_price = round_money(item.new_price, product.currency)
             context = await self.get_pricing_context(session, resolved)
             if context is not None:
-                refuse_outside_range(resolved, item.new_price, context)
+                refuse_outside_range(resolved, new_price, context)
             before = product.price
             if currency is None:
                 currency = product.currency
@@ -746,23 +765,23 @@ class MockTelecomMerchant(MerchantBackend):
             unit_cost = self._unit_cost(resolved)
             if plan is not None:
                 # Monthly revenue impact across every active line on the plan.
-                margin_impact += (item.new_price - before) * int(plan["subscribers"])
+                margin_impact += (new_price - before) * int(plan["subscribers"])
                 radius = self._blast_radius_note(resolved)
                 if radius:
                     notes.append(radius)
             else:
                 sales = self._sales_last_30d(resolved) or 0
-                margin_impact += (item.new_price - before) * sales / 30 * 7
+                margin_impact += (new_price - before) * sales / 30 * 7
             if unit_cost is not None:
                 margin_before = margin_pct(before, unit_cost)
-                margin_after = margin_pct(item.new_price, unit_cost)
+                margin_after = margin_pct(new_price, unit_cost)
                 margins.append((margin_before, margin_after))
                 notes.append(
                     f"{resolved} margin: {margin_before}% → {margin_after}% "
                     f"({margin_after - margin_before:+.1f} pts)"
                 )
             change_items.append(
-                ChangeItem(target=resolved, field="price", before=before, after=item.new_price)
+                ChangeItem(target=resolved, field="price", before=before, after=new_price)
             )
         return self.ledger.stage(
             kind=ChangeKind.PRICE_UPDATE,
@@ -797,12 +816,12 @@ class MockTelecomMerchant(MerchantBackend):
                 inventory = self._inventory.get(resolved)
                 if inventory is None:
                     raise ChangeNotApplicable(
-                        f"{product.title} is a service, not stocked "
+                        f"{resolved} is a service plan, not stocked "
                         "hardware — ACME Mobile holds no inventory for it. Pause or activate "
                         "its availability, or use the pricing tools instead."
                     )
                 current: Any = int(inventory["stock"])
-                after: Any = current + (item.quantity or 0)
+                after: Any = current + item.quantity
                 field = "stock"
             else:
                 after = "paused" if item.action == "pause" else "active"
@@ -825,14 +844,8 @@ class MockTelecomMerchant(MerchantBackend):
     ) -> StagedChange:
         """A promotional price for a date window, recorded as a window when applied; the
         standing price does not move and ``nights`` is ignored."""
-        try:
-            window_days = max(
-                1,
-                (date.fromisoformat(promotion.ends) - date.fromisoformat(promotion.starts)).days
-                + 1,
-            )
-        except ValueError:
-            window_days = 30
+        window = date.fromisoformat(promotion.ends) - date.fromisoformat(promotion.starts)
+        window_days = window.days + 1
         items = []
         margin_impact = 0.0
         margins: list[tuple[float, float]] = []
@@ -843,12 +856,17 @@ class MockTelecomMerchant(MerchantBackend):
             raise ValueError(f"no listing {missing[0]}")
         # A promotion on a family is a promotion on each of its variants.
         targets = promotion_targets(requested.values())
+        pricing: dict[str, PricingContext] = {}
         for product in targets:
             resolved = product.product_id
             if currency is None:
                 currency = product.currency
+            if context := await self.get_pricing_context(session, resolved):
+                pricing[resolved] = context
             discount_value = product.price * promotion.discount_pct / 100
-            promo_price = round(product.price * (1 - promotion.discount_pct / 100), 2)
+            promo_price = round_money(
+                product.price * (1 - promotion.discount_pct / 100), product.currency
+            )
             plan = self._plans.get(resolved)
             if plan is not None:
                 # Revenue impact across the plan's base for the window's share of a month.
@@ -884,6 +902,7 @@ class MockTelecomMerchant(MerchantBackend):
             margin_before_pct=margins[0][0] if len(margins) == 1 else None,
             margin_after_pct=margins[0][1] if len(margins) == 1 else None,
             guardrail_notes=notes or None,
+            pricing=pricing,
         )
         self._promotion_windows[change.change_id] = {
             "starts": promotion.starts,
@@ -905,9 +924,15 @@ class MockTelecomMerchant(MerchantBackend):
         return self.ledger.pending()
 
     async def apply_change(self, session: MerchantSessionContext, change_id: str) -> StagedChange:
-        applied = self.ledger.apply(change_id, actor=session.operator)
+        refuse_reversed_campaign(self._campaigns, self.ledger.get(change_id))
+        applied = self.ledger.apply(change_id, actor=session.operator, live_value=self._live_value)
         self._apply_to_live_state(applied)
         return applied
+
+    def _live_value(self, item: ChangeItem) -> Any:
+        return live_item_value(
+            item, campaigns=self._campaigns, listing=self._details, delta_fields=("stock",)
+        )
 
     async def discard_change(
         self,
@@ -922,6 +947,9 @@ class MockTelecomMerchant(MerchantBackend):
     def _apply_to_live_state(self, change: StagedChange) -> None:
         """Make an approved change visible in the shared consumer-facing state — a plan
         price change moves the storefront price AND the demo account's derived bill."""
+        if change.kind is ChangeKind.CAMPAIGN:
+            apply_campaign(self._campaigns, change)
+            return
         for item in change.items:
             product = self._product(item.target)
             if product is not None and change.kind in {
@@ -993,8 +1021,6 @@ class MockTelecomMerchant(MerchantBackend):
                         "change_id": change.change_id,
                     }
                 )
-            elif change.kind is ChangeKind.CAMPAIGN:
-                apply_campaign_item(self._campaigns, item)
 
     # ------------------------------------------------------------------
     # Merchant context

@@ -29,13 +29,10 @@ from commerce_common.mcp_server import ConnectionExecutors, enforce_local_only_b
 from commerce_common.memory import JsonFileMemoryStore, MemoryStore, MemoryWriteFilter
 from commerce_common.skills import SkillRegistry
 from merchant_agent import (
-    InventoryActionItem,
-    ListingFilters,
     MerchantAgentConfig,
     MerchantBackend,
     MerchantSessionContext,
     MerchantSessionState,
-    PriceUpdateItem,
 )
 from merchant_agent.executor import MerchantToolExecutor, build_memory
 from merchant_agent.tools.registry import INLINE_CONTEXT_DESCRIPTIONS, build_tools
@@ -142,6 +139,10 @@ def build_server(
         server, contracts_by_name(build_tools(cfg, skill_names=[])), HOSTED_DESCRIPTION_OVERRIDES
     )
 
+    # Structured and numeric arguments are typed ``Any`` so a malformed value reaches the
+    # executor, which checks it against the registry's contract and answers by naming the
+    # field; the published schema is the registry's either way.
+
     @register("get_business_snapshot")
     async def get_business_snapshot(ctx: Context, period: str | None = None) -> str:
         return await executors.call(ctx, "get_business_snapshot", {"period": period})
@@ -165,9 +166,7 @@ def build_server(
         return await executors.call(ctx, "get_campaign_performance", {"campaign_id": campaign_id})
 
     @register("search_listings")
-    async def search_listings(
-        query: str, ctx: Context, filters: ListingFilters | None = None, limit: int = 8
-    ) -> str:
+    async def search_listings(query: str, ctx: Context, filters: Any = None, limit: Any = 8) -> str:
         return await executors.call(
             ctx, "search_listings", {"query": query, "filters": filters, "limit": limit}
         )
@@ -194,33 +193,29 @@ def build_server(
 
     @register("stage_listing_update")
     async def stage_listing_update(
-        listing_id: str, fields: dict[str, Any], ctx: Context, note: str | None = None
+        listing_id: str, fields: Any, ctx: Context, note: str | None = None
     ) -> str:
         return await executors.call(
             ctx, "stage_listing_update", {"listing_id": listing_id, "fields": fields, "note": note}
         )
 
     @register("stage_price_update")
-    async def stage_price_update(
-        items: list[PriceUpdateItem], ctx: Context, note: str | None = None
-    ) -> str:
+    async def stage_price_update(items: Any, ctx: Context, note: str | None = None) -> str:
         return await executors.call(ctx, "stage_price_update", {"items": items, "note": note})
 
     @register("stage_inventory_action")
-    async def stage_inventory_action(
-        items: list[InventoryActionItem], ctx: Context, note: str | None = None
-    ) -> str:
+    async def stage_inventory_action(items: Any, ctx: Context, note: str | None = None) -> str:
         return await executors.call(ctx, "stage_inventory_action", {"items": items, "note": note})
 
     @register("stage_promotion")
     async def stage_promotion(
         name: str,
-        listing_ids: list[str],
-        discount_pct: float,
+        listing_ids: Any,
+        discount_pct: Any,
         starts: str,
         ends: str,
         ctx: Context,
-        nights: list[str] | None = None,
+        nights: Any = None,
     ) -> str:
         draft: dict[str, Any] = {
             "name": name,
@@ -240,7 +235,7 @@ def build_server(
         campaign_id: str | None = None,
         objective: str | None = None,
         audience: str | None = None,
-        budget: float | None = None,
+        budget: Any = None,
         copy_text: str | None = None,
         starts: str | None = None,
         ends: str | None = None,

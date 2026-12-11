@@ -17,9 +17,10 @@ export function useCatalogIndex<P extends { product_id: string }>(
   useEffect(() => {
     let promise = indexes.get(load) as Promise<Record<string, P>> | undefined;
     if (!promise) {
-      promise = load().then((products) =>
-        Object.fromEntries((products ?? []).map((product) => [product.product_id, product])),
-      );
+      promise = load().then((products) => {
+        if (!products) indexes.delete(load); // the next card tries again
+        return Object.fromEntries((products ?? []).map((product) => [product.product_id, product]));
+      });
       indexes.set(load, promise);
     }
     let mounted = true;

@@ -3,7 +3,10 @@
 
 from datetime import date, timedelta
 
-from shopping_agent import SearchFilters
+import pytest
+
+from merchant_agent import InventoryActionItem
+from shopping_agent import SearchFilters, Unavailable
 from travel.api.mock_travel import MockTravel
 
 
@@ -241,6 +244,30 @@ async def test_add_to_cart_books_planned_nights_for_stays(backend, session):
     cart = await backend.add_to_cart(session, "AL-STAY-101", 1)
     assert next(i for i in cart.items if i.product_id == "AL-STAY-101").quantity == 1
     backend.reset_session(session.session_id)
+
+
+async def test_a_sold_out_stay_is_refused_as_having_no_availability(backend, session):
+    found = await backend.search_products(session, "Kyoto ryokan Arashiyama")
+    assert any(p.product_id == "AL-STAY-106" and p.in_stock is False for p in found)
+
+    with pytest.raises(Unavailable) as refused:
+        await backend.add_to_cart(session, "AL-STAY-106", 1)
+    assert str(refused.value) == "AL-STAY-106 has no availability"
+    assert (await backend.get_cart(session)).items == []
+
+
+async def test_a_listing_the_supplier_pauses_stops_taking_bookings(
+    backend, merchant, session, operator_session
+):
+    assert backend.products["AL-STAY-101"].in_stock is True
+    pause = await merchant.stage_inventory_action(
+        operator_session, [InventoryActionItem(listing_id="AL-STAY-101", action="pause")]
+    )
+    await merchant.apply_change(operator_session, pause.change_id)
+
+    with pytest.raises(Unavailable, match="AL-STAY-101 has no availability"):
+        await backend.add_to_cart(session, "AL-STAY-101", 1)
+    assert (await backend.get_cart(session)).items == []
 
 
 async def test_policy_search(backend, session):

@@ -11,9 +11,7 @@ approval mark. A gate that holds returns a :class:`ToolOutcome` naming itself.
 
 from __future__ import annotations
 
-import json
 from collections.abc import Iterable
-from typing import Any
 
 from commerce_common.streaming import ToolOutcome
 
@@ -80,34 +78,6 @@ def applied_confirmation(change_id: str, kind_value: str, operator: str) -> str:
         f"Applied {change_id} ({kind_value}) as {operator}. "
         "Confirm to the operator what changed and where it is now visible."
     )
-
-
-def coerce_object_arg(value: Any) -> dict[str, Any] | None:
-    """The dict, also when the model sent it as JSON text; None otherwise."""
-    if isinstance(value, dict):
-        return value
-    if isinstance(value, str):
-        try:
-            parsed = json.loads(value)
-        except ValueError:
-            return None
-        if isinstance(parsed, dict):
-            return parsed
-    return None
-
-
-def coerce_array_arg(value: Any) -> list[Any] | None:
-    """The list, also when the model sent it as JSON text; None otherwise."""
-    if isinstance(value, list):
-        return value
-    if isinstance(value, str):
-        try:
-            parsed = json.loads(value)
-        except ValueError:
-            return None
-        if isinstance(parsed, list):
-            return parsed
-    return None
 
 
 def check_listing_provenance(

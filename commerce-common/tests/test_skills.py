@@ -28,6 +28,25 @@ def test_parse_skill_md_requires_frontmatter():
         parse_skill_md("# no frontmatter here")
     with pytest.raises(SkillLoadError):
         parse_skill_md("---\nname: only-name\n---\nbody")
+    with pytest.raises(SkillLoadError):
+        parse_skill_md("---\nname: exchanges\ndescription: left open\nbody\n")
+    with pytest.raises(SkillLoadError):
+        parse_skill_md("---\njust words\n---\nbody")
+    with pytest.raises(SkillLoadError):
+        parse_skill_md("---\nname: {unbalanced\n---\nbody")
+
+
+def test_only_a_line_of_three_dashes_closes_the_frontmatter():
+    skill = parse_skill_md(
+        '---\nname: exchanges\ndescription: "Returns -- and --- exchanges"\n---\n'
+        "# Exchanges\n\nSizing\n---\nMeasure before reordering.\n"
+    )
+    assert skill.description == "Returns -- and --- exchanges"
+    assert skill.body == "# Exchanges\n\nSizing\n---\nMeasure before reordering."
+    crlf = parse_skill_md(
+        '---\r\nname: exchanges\r\ndescription: "One -- or two"\r\n---\r\nBody\r\n'
+    )
+    assert (crlf.name, crlf.description, crlf.body) == ("exchanges", "One -- or two", "Body")
 
 
 def test_load_skill_dir_serves_the_body_through_the_registry(tmp_path):

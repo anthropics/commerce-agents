@@ -29,15 +29,15 @@ approval apply a change; by default the preview card's button applies it.
 
 Storefront (`scripts/smoke_chat.py --vertical travel` runs the same three turns):
 
-1. Plan me a long weekend in Lisbon in mid-October — boutique stay, a couple of experiences, walkable neighborhood. Lay it out day by day.
+1. Plan me a long weekend in Lisbon next month — boutique stay, a couple of experiences, walkable neighborhood. Lay it out day by day.
 2. Compare the stay you picked against a refundable alternative — what's the price difference for flexibility?
 3. Add the refundable stay to my trip, and what does ACME Travel's cancellation window look like for it?
 
-Portal (`scripts/smoke_chat.py --vertical travel --merchant`; the third turn is refused
+Portal (`scripts/smoke_chat.py --vertical travel --merchant`; the third turn applies nothing
 until the change is approved on its card, and the last two follow the approval):
 
-1. Home says two stays are pacing soft. Which two, how does their October look on the calendar, and where should rates move?
-2. Ease the midweek rates by about ten percent on the two softest properties, but only for their soft October weeks. The rest of the calendar stays where it is. Show me the impact before anything goes live.
+1. Home says two stays are pacing soft. Which two, how does the soft stretch look on the calendar, and where should rates move?
+2. Ease the midweek rates by about ten percent on the two softest properties, but only for their soft weeks. The rest of the calendar stays where it is. Show me the impact before anything goes live.
 3. That works — approve it.
 4. Now draft a shoulder-season campaign for those same two properties to go with the rate move: email to past guests, a modest budget of around $600. Stage it as a draft so I can read it first.
 5. Which of our listings are losing us bookings on the page itself? If a description is thin, tell me which one; if the pages are fine, say so and tell me where the gap really is.
@@ -66,7 +66,7 @@ Single prompts, each in a fresh session:
 - `api/occupancy.py`: registers `present_occupancy_calendar`; the agent names stays and a
   window; every figure comes from `get_occupancy_calendar`.
 - `api/agent_config.py`: the two configs. The shopping one asks for `travel_date` on dated
-  searches; the merchant one adds occupancy terms to `metrics_intent_terms` and
+  searches and sets a `domain_rules` line on naming places; the merchant one adds
   `nightly_rate` to `price_bearing_fields` and `listing_update_blocked_fields`.
 - `api/main.py`: the storefront host with the itinerary extension and an
   `InMemoryMemoryStore` that `MemorySeeder` refills from `data/memory-seed.json` on boot.

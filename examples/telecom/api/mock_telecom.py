@@ -11,6 +11,7 @@ cart rule.
 
 from __future__ import annotations
 
+import re
 from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
@@ -28,6 +29,7 @@ from demo_common.storefront_fixtures import (
     load_users,
     matches_attribute_filters,
     newest_orders,
+    option_text,
     orders_for,
     preferences_of,
     rank_products,
@@ -57,6 +59,8 @@ DATA_DIR = example_data_dir(__file__)
 # A customer has one line in each of these categories: adding another replaces it.
 _SINGLE_LINE_CATEGORIES = {"plans", "home-internet"}
 _MIN_DATA_GB = "min_data_gb"
+_STORAGE_GB = "storage_gb"
+_GIGABYTES = re.compile(r"(\d)\s*gb\b")
 
 # Figures the policies in data/policies.json state, held once so the account context
 # and the policy text agree: trade-in credit by device tier, the contract clock, the
@@ -139,6 +143,22 @@ def _add_months(start: date, months: int) -> date:
     return date(year, month, min(start.day, 28))
 
 
+def _option_meets(product: ProductDetails, key: str, wanted: str) -> bool:
+    """Whether the product's options answer a filter: the option ``key`` names contains
+    the wanted value or, for a key the product carries under no name, some option value
+    is the wanted value or has it as a whole word. A phone sold in one size states its
+    storage as an attribute, which reads here as the option a family would list."""
+    wanted = _GIGABYTES.sub(r"\1 gb", wanted)
+    storage = product.attributes.get(_STORAGE_GB)
+    one_size = [f"{storage} gb"] if storage else []
+    if key in product.options:
+        return any(wanted in value.lower() for value in product.options[key])
+    if key in product.attributes:
+        return key == _STORAGE_GB and wanted in one_size
+    offered = [value.lower() for values in product.options.values() for value in values]
+    return any(wanted == value or wanted in value.split() for value in offered + one_size)
+
+
 class MockTelecom(StorefrontBackend):
     def __init__(self, data_dir: Path = DATA_DIR) -> None:
         catalog, self.products, self.variants = load_catalog(data_dir)
@@ -175,7 +195,9 @@ class MockTelecom(StorefrontBackend):
             "title": product.title,
             "brand": product.brand or "",
             "category": product.category or "",
-            "attributes": " ".join(f"{k} {v}" for k, v in product.attributes.items()),
+            "attributes": " ".join(f"{k} {v}" for k, v in product.attributes.items())
+            + " "
+            + option_text(product),
             "description": f"{product.short_description or ''} {product.long_description or ''}",
         }
 
@@ -193,7 +215,16 @@ class MockTelecom(StorefrontBackend):
 
     @staticmethod
     def _soft_filter(product: ProductDetails, filters: SearchFilters) -> bool:
-        return matches_attribute_filters(product, filters, ignore=frozenset({_MIN_DATA_GB}))
+        """A filter one of the family's option values meets (storage 256 GB, a color) is
+        answered by the options; the rest are read against the attributes."""
+        by_option = {
+            key
+            for key, value in filters.attributes.items()
+            if _option_meets(product, key, str(value).lower())
+        }
+        return matches_attribute_filters(
+            product, filters, ignore=frozenset({_MIN_DATA_GB, *by_option})
+        )
 
     async def search_products(
         self,

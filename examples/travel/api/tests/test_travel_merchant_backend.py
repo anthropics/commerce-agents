@@ -7,6 +7,7 @@ import pytest
 
 from merchant_agent import (
     ChangeKind,
+    ChangeNotApplicable,
     GuardrailViolation,
     ListingFilters,
     PriceUpdateItem,
@@ -174,6 +175,22 @@ async def test_apply_base_rate_change_updates_the_shared_catalog(
     assert refreshed.last_changed is not None
 
 
+async def test_a_base_rate_outside_the_reported_range_is_refused_before_the_move_cap(
+    merchant, backend, operator_session
+):
+    # The Baixa guesthouse floor is 1.15 x nightly cost and its ceiling 1.3 x the standing rate;
+    # both sit outside the 20% move cap, so the range refusal is the one that answers.
+    context = await merchant.get_pricing_context(operator_session, "AL-STAY-103")
+    assert (context.min_price, context.max_price) == (60.86, 163.8)
+    for rate, refusal in ((60.0, "below the floor of 60.86"), (165.0, "above the ceiling")):
+        with pytest.raises(ChangeNotApplicable, match=refusal):
+            await merchant.stage_price_update(
+                operator_session, [PriceUpdateItem(listing_id="AL-STAY-103", new_price=rate)]
+            )
+    assert await merchant.get_pending_changes(operator_session) == []
+    assert backend.products["AL-STAY-103"].price == 126.0
+
+
 async def test_merchant_context_names_the_supplier(merchant, operator_session):
     context = await merchant.get_merchant_context(operator_session)
     assert context["supplier"] == "ACME Travel — city stays portfolio"
@@ -283,3 +300,10 @@ async def test_staged_promotion_windows_track_the_ledger(merchant, operator_sess
 
     await merchant.apply_change(operator_session, change.change_id)
     assert merchant.staged_promotion_windows() == []
+
+
+async def test_a_listing_outside_the_supplier_portfolio_cannot_be_read(merchant, operator_session):
+    assert await merchant.get_listing(operator_session, "AL-STAY-101") is not None
+    assert "AL-STAY-105" in merchant.storefront.products
+    assert await merchant.get_listing(operator_session, "AL-STAY-105") is None
+    assert await merchant.get_pricing_context(operator_session, "AL-STAY-105") is None

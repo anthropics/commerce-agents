@@ -14,14 +14,19 @@ A request's cacheable prefix runs `tools`, then `system`, then the messages; a b
 back. The reference agents place three, all from `commerce_common/prompt_assembly.py`:
 
 1. **The last tool**: `with_tool_cache_control(tools)`.
-2. **The static system text**: `build_system_blocks(static, context)` marks it and appends the context block unmarked.
+2. **The static system text**: `build_system_blocks(static)` marks it; nothing per request goes in `system`.
 3. **The newest persisted message**: `build_request_messages(messages, rolling_breakpoint=...)` marks the last persisted
    block on the outgoing request only; the next call then reads the earlier rounds, search payloads included, from cache.
 
-Everything per request goes in the context block, which the role's `build_dynamic_context(...)` renders once per turn.
-In the static block or the tool list, those bytes would break the system or tool span on every request; in the context block they cost
-one re-read of the conversation on a turn whose cart, page, or facts moved, and the rolling marker holds from that turn's
-next round. The clock renders to the hour (`context_clock`), so a new minute moves nothing.
+Everything per request goes in the context message: the role's `build_dynamic_context(...)` renders it once per turn,
+`context_message(...)` wraps it as a system-role message, and the turn loop appends it to `messages` after the user's
+message, where it stays. In the static block or the tool list, those bytes would break the system or tool span on every
+request and invalidate the thinking blocks the model signed over the conversation. As a message they leave the
+conversation append-only, and every turn reads the whole prior conversation, earlier context messages included, from
+cache. The clock renders to the hour (`context_clock`).
+
+On a model before 5.5 the same context text is a second system block behind the static one's mark, and the conversation
+is a cache read until that text changes; `docs/deployment.md`, "Earlier models", lists the other differences.
 
 ## The split as implemented
 
@@ -31,7 +36,7 @@ next round. The clock renders to the hour (`context_clock`), so a new minute mov
   takes preferences, memory facts, the cart, the page, the account block, and the time; merchant takes the store context,
   memory facts, and the time. Backend context blocks have their own size cap.
 - `ShoppingAgent.__init__` and `MerchantAgent.__init__` (each role's `runtime-messages-api` `orchestrator.py`) build
-  `_static_system` and `_tools` once per process; `stream_turn` renders the context block per turn and calls
+  the static text and `_tools` once per process; `stream_turn` appends the context message once per turn and calls
   `build_request_messages` per model call.
 - `build_tools` in each role's `tools/registry.py` emits the built-ins in a fixed order (the merchant builder adds `run_analysis` after them when enabled), the `load_skill` enum sorted,
   then extensions in the order given, then `web_search` when enabled; every registered tool ships on every request, and
@@ -41,21 +46,25 @@ next round. The clock renders to the hour (`context_clock`), so a new minute mov
 
 ## When the rolling marker is skipped
 
-Two rounds carry no marker. A bare first call (one message): a one-shot session would pay the write without a read, and
-the second call's marker covers the first message anyway. A round whose `tool_choice` is other than `auto` (the
-grounding-forced first iteration and the forced-text last one): `tool_choice` keys the messages span, so an entry written
-under a forced round is unreadable by the auto rounds after it; the system and tool spans still hit. Both live in
-`build_request_messages` and the loops' `rolling_breakpoint=` argument; `rolling_conversation_cache` turns the marker off
-for debugging.
+Two rounds carry no marker. A session's first call (no assistant message yet): a one-shot session would pay the write
+without a read, and the second call's marker covers those messages anyway. The capped last round, whose `tool_choice` is
+`none`, and on an earlier model a first round forced by a grounding rule: `tool_choice` keys the messages span, so an
+entry written under either is one no `auto` round reads; the system and tool spans still hit. Both live in
+`build_request_messages` and the loops' `rolling_breakpoint=` argument; `rolling_conversation_cache` turns the marker
+off for debugging.
 
-## When the conversation is compacted
+## Long sessions
 
-When a turn's last call was given `compact_history_above_tokens` or more (its usage says; the default is the platform's
-own tool-result-clearing default, a tenth of the window), the turn ends with `compact_history` in
-`commerce_common/turn.py`, which replaces the oldest tool results in the stored conversation with a one-line marker
-until the conversation is half its previous size. The next turn's first round rewrites the messages span once and later
-rounds read the shorter one; `turn_complete.results_cleared` tells a host that appends its transcript to rewrite it. The
-system and tool spans, the messages, and the write gates are unaffected; provenance lives on the session state.
+The loops never edit or drop an earlier message: the models that sign their thinking blocks require it, and it keeps the
+messages span a cache read. A session runs on the model's context window, and a turn past it ends with a notice
+(`reply_notice` in `commerce_common/turn.py`). A deployment whose sessions run long sets
+`clear_tool_results_above_tokens` (`commerce_common/config.py`; 0 by default, the feature being in beta): past that many
+input tokens the API clears the oldest tool results from its own copy of the conversation, server-side, so the stored
+history and its thinking blocks are untouched (`context_management_request_fields`; `docs/deployment.md` has the header
+and the platforms). Each clearing re-reads the messages after the cleared results instead of taking them from cache,
+so the trigger belongs near the API's 100,000 default. Trimming old tool results client-side would invalidate every
+later thinking block and break the messages span. The write gates are unaffected either way; provenance lives on the
+session state.
 
 ## Config fields that are prompt bytes
 
@@ -64,27 +73,27 @@ The fields marked `(prompt)` in `commerce_common/config.py` and the role configs
 
 | Config | Fields |
 |---|---|
-| `BaseAgentConfig` (`commerce_common/config.py`) | `brand_name`, `assistant_name`, `brand_voice`, `enable_web_search` |
-| `ShoppingAgentConfig` (`shopping_agent/config.py`) | `domain_search_notes`, `enable_disclosures`, and the system switches `enable_cart`, `enable_orders`, `enable_policies`, `enable_fulfillment` |
+| `BaseAgentConfig` (`commerce_common/config.py`) | `brand_name`, `assistant_name`, `brand_voice`, `enable_web_search`, `close_on_presentation` |
+| `ShoppingAgentConfig` (`shopping_agent/config.py`) | `domain_rules`, `domain_search_notes`, `enable_disclosures`, and the system switches `enable_cart`, `enable_orders`, `enable_policies`, `enable_fulfillment` |
 | `MerchantAgentConfig` (`merchant_agent/config.py`) | `enable_analysis`, `require_host_approval`, `approval_surface`, `stage_shows_preview`, and the system switches `enable_listing_edits`, `enable_inventory`, `enable_pricing`, `enable_campaigns`; `max_items_per_change` and `max_search_results` set `maxItems` and `maximum` on tool schemas |
 
-Skills, presentation extensions, and delegates are prompt bytes too. Gate lexicons, guardrail limits, memory settings,
-the latency knobs (`eager_tool_dispatch`, `rolling_conversation_cache`, `eager_partial_frames`,
-`close_on_presentation`), cart caps, and `compact_history_above_tokens` are not; `tests/test_role_registries.py`
-asserts it for each.
+Skills, presentation extensions, and delegates are prompt bytes too. Guardrail limits, memory settings, the latency
+knobs (`eager_tool_dispatch`, `rolling_conversation_cache`, `eager_partial_frames`), and cart
+caps are not; `tests/test_role_registries.py` asserts it for each.
 
 ## What breaks a hit
 
 - Anything per request in the static block or the tool list: a name, a cart count, a page, a clock, a request id. The
-  context block takes the first four; a request id belongs nowhere.
+  context message takes the first four; a request id belongs nowhere.
 - A set or dict iterated into prompt text or a schema without sorting.
 - `tools[]` membership decided per request (a flag read per request instead of once at construction).
 - Rebuilding the static text or the tool list inside the turn instead of in the constructor.
 - Persisting the rolling marker into the stored conversation, which then gains one marker per turn.
+- Editing or dropping an earlier message, which rewrites the messages span and invalidates signed thinking blocks.
 - Toggling a `(prompt)` field, a skill, or an extension on a running deployment; each is a redeploy.
 - A prompt variant chosen per request instead of per deployment.
 - A prefix under the model's minimum cacheable length, which writes nothing.
-- A forced `tool_choice` (grounding first, `none` last) misses the messages span only; the loops skip the marker there.
+- The capped round's `tool_choice: none` misses the messages span only; the loops skip the marker there.
 
 ## How to verify
 

@@ -573,7 +573,7 @@ class FakeMerchantBackend(MerchantBackend):
                 target=item.listing_id,
                 field="stock",
                 before=_listing_or_variant(item.listing_id).stock,
-                after=(_listing_or_variant(item.listing_id).stock + (item.quantity or 0))
+                after=(_listing_or_variant(item.listing_id).stock + item.quantity)
                 if item.action == "restock"
                 else item.action,
             )

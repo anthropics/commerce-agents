@@ -203,29 +203,31 @@ async def ground(
     executor: BaseToolExecutor,
 ) -> str:
     """The prefetching form of the grounding rules: every rule that fires on the user's
-    own words runs its tool now, and the tool's answer is appended under the rule's
-    intro, a miss or a held call included (fenced here, since the tool writes those
-    bare). A tool that raises, or answers with nothing, appends nothing; the raise is
-    logged at warning level with its traceback."""
+    own words runs its tool now, once per input the rule returned, and each answer is
+    appended under the rule's intro, a miss or a held call included (fenced here, since
+    the tool writes those bare). A call that raises, or answers with nothing, appends
+    nothing; the raise is logged at warning level with its traceback."""
     parts = [text]
     for rule in rules:
-        if rule.prefetch_intro is None or (args := rule.fires(config, text, state)) is None:
+        if rule.prefetch_intro is None:
             continue
-        try:
-            outcome = await executor.dispatch(rule.tool, args)
-        except Exception:  # grounding never breaks the turn
-            logger.warning(
-                "grounding prefetch of %s failed and the turn continues without it",
-                rule.tool,
-                exc_info=True,
-            )
-            continue
-        if not outcome.result_text:
-            continue
-        body = outcome.result_text
-        if outcome.refused:
-            body = executor.fence.fence_payload(body)
-        parts.append(f"{rule.prefetch_intro(args)}\n{body}")
+        # Evaluated inside the loop: an earlier rule's read may already have marked ids as seen.
+        for args in rule.inputs(config, text, state):
+            try:
+                outcome = await executor.dispatch(rule.tool, args)
+            except Exception:  # grounding never breaks the turn
+                logger.warning(
+                    "grounding prefetch of %s failed and the turn continues without it",
+                    rule.tool,
+                    exc_info=True,
+                )
+                continue
+            if not outcome.result_text:
+                continue
+            body = outcome.result_text
+            if outcome.refused:
+                body = executor.fence.fence_payload(body)
+            parts.append(f"{rule.prefetch_intro(args)}\n{body}")
     return "\n\n".join(parts)
 
 

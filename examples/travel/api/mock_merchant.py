@@ -13,19 +13,28 @@ from pathlib import Path
 from typing import Any
 
 from demo_common.merchant_fixtures import (
+    BucketValue,
     alert_counts,
-    apply_campaign_item,
+    apply_campaign,
+    bucket_ratio,
+    bucket_total,
+    daily_series,
     filter_listings,
     is_browse,
+    listing_field,
+    live_item_value,
     load_campaigns,
     load_issues,
     margin_pct,
-    metric_window,
     named_ids,
     rebase_daily,
+    refuse_outside_range,
+    refuse_reversed_campaign,
+    round_money,
     snapshot_of,
     stage_campaign,
     staged_promotion_windows,
+    window_for_period,
 )
 from demo_common.storefront_fixtures import find_by_id, load_json
 from merchant_agent import (
@@ -45,7 +54,6 @@ from merchant_agent import (
     MerchantAgentConfig,
     MerchantBackend,
     MerchantSessionContext,
-    MetricPoint,
     MetricSeries,
     OrderIssue,
     PriceUpdateItem,
@@ -62,6 +70,23 @@ from .mock_travel import DATA_DIR, MockTravel, load_occupancy
 _SOFT_MIDWEEK_PCT = 55
 _NEARLY_SOLD_OUT_PCT = 93
 _DEFAULT_ROOMS = 12
+# Every metric name the daily rows answer, with how its value is read from a bucket.
+_DAILY_METRIC_VALUES: dict[str, BucketValue] = {
+    "sales": bucket_total("revenue"),
+    "revenue": bucket_total("revenue"),
+    "orders": bucket_total("bookings"),
+    "bookings": bucket_total("bookings"),
+    "room_nights": bucket_total("room_nights"),
+    "traffic": bucket_total("traffic"),
+    "conversion": bucket_ratio("bookings", "traffic", pct=True),
+    "conversion_rate": bucket_ratio("bookings", "traffic", pct=True),
+    "average_order_value": bucket_ratio("revenue", "bookings"),
+    "aov": bucket_ratio("revenue", "bookings"),
+    "average_booking_value": bucket_ratio("revenue", "bookings"),
+    "adr": bucket_ratio("revenue", "room_nights"),
+    "average_daily_rate": bucket_ratio("revenue", "room_nights"),
+    "average_nightly_rate": bucket_ratio("revenue", "room_nights"),
+}
 _MONEY_METRICS = {
     "sales",
     "revenue",
@@ -338,44 +363,16 @@ class MockTravelMerchant(MerchantBackend):
         segment: str | None = None,
     ) -> MetricSeries:
         del session
-        current, _, label = metric_window(self._daily, period or "last_30_days")
+        current, _, label, window_note = window_for_period(self._daily, period, "last_30_days")
         cleaned = metric.strip().lower().replace(" ", "_")
         segment_cleaned = (segment or "").strip().lower().replace(" ", "-") or None
-
-        def value_for(rows: list[dict[str, Any]]) -> float:
-            """The metric over one bucket of daily rows (a single day or a week) — ratio
-            metrics are recomputed from the bucket's totals, never summed per day."""
-            revenue = sum(r["revenue"] for r in rows)
-            bookings = sum(r["bookings"] for r in rows)
-            room_nights = sum(r["room_nights"] for r in rows)
-            traffic = sum(r["traffic"] for r in rows)
-            if segment_cleaned == "lisbon" and cleaned in {"sales", "revenue"}:
-                return round(sum(r["lisbon_revenue"] for r in rows), 2)
-            if cleaned in {"sales", "revenue"}:
-                return round(revenue, 2)
-            if cleaned in {"orders", "bookings"}:
-                return float(bookings)
-            if cleaned == "room_nights":
-                return float(room_nights)
-            if cleaned == "traffic":
-                return float(traffic)
-            if cleaned in {"conversion", "conversion_rate"}:
-                return round(bookings / traffic * 100, 2) if traffic else 0.0
-            if cleaned in {"average_order_value", "aov", "average_booking_value"}:
-                return round(revenue / bookings, 2) if bookings else 0.0
-            if cleaned in {"adr", "average_daily_rate", "average_nightly_rate"}:
-                return round(revenue / room_nights, 2) if room_nights else 0.0
-            return round(revenue, 2)
-
-        if granularity == "week":
-            points = [
-                MetricPoint(
-                    date=current[start]["date"], value=value_for(current[start : start + 7])
-                )
-                for start in range(0, len(current), 7)
-            ]
-        else:
-            points = [MetricPoint(date=row["date"], value=value_for([row])) for row in current]
+        value_for = _DAILY_METRIC_VALUES.get(cleaned)
+        by_segment = None
+        if segment_cleaned == "lisbon" and cleaned in {"sales", "revenue"}:
+            by_segment = bucket_total("lisbon_revenue")  # the one series the rows split out
+        points, untracked = daily_series(
+            current, value_for, granularity, segment=segment_cleaned, by_segment=by_segment
+        )
         unit = self._currency if cleaned in _MONEY_METRICS else None
         return MetricSeries(
             metric=cleaned,
@@ -384,6 +381,7 @@ class MockTravelMerchant(MerchantBackend):
             period=label,
             segment=segment_cleaned,
             points=points,
+            note=untracked or window_note,
         )
 
     async def get_campaign_performance(
@@ -424,7 +422,7 @@ class MockTravelMerchant(MerchantBackend):
                 listing
                 for p in products
                 if p.product_id in portfolio and (listing := self._listing(p.product_id))
-            ][: max(limit, 8)]
+            ]
         return filter_listings(
             listings,
             filters,
@@ -436,6 +434,11 @@ class MockTravelMerchant(MerchantBackend):
         self, session: MerchantSessionContext, listing_id: str
     ) -> ListingDetails | None:
         del session
+        # Only the supplier's own stays can be read, and so changed.
+        details = self._details(listing_id)
+        return details if details and details.listing_id in self._portfolio_ids() else None
+
+    def _details(self, listing_id: str) -> ListingDetails | None:
         resolved = find_by_id(self.storefront.products, listing_id)
         listing = self._listing(resolved) if resolved else None
         if resolved is None or listing is None:
@@ -528,7 +531,7 @@ class MockTravelMerchant(MerchantBackend):
     ) -> PricingContext | None:
         del session
         product = self.storefront.products.get(listing_id)
-        if product is None:
+        if product is None or listing_id not in self._portfolio_ids():
             return None
         row = self._state_row(listing_id)
         unit_cost = self._nightly_cost(listing_id)
@@ -546,6 +549,7 @@ class MockTravelMerchant(MerchantBackend):
             unit_cost=unit_cost,
             margin_pct=margin_pct,
             min_price=round(unit_cost * 1.15, 2),
+            min_price_basis="cost",
             max_price=round(product.price * 1.3, 2),
             max_price_delta_pct=self.config.max_price_delta_pct,
             max_promotion_discount_pct=self.config.max_promotion_discount_pct,
@@ -573,7 +577,7 @@ class MockTravelMerchant(MerchantBackend):
             ChangeItem(
                 target=listing.listing_id,
                 field=name,
-                before=getattr(listing, name, listing.attributes.get(name)),
+                before=listing_field(listing, name),
                 after=value,
             )
             for name, value in fields.items()
@@ -607,22 +611,26 @@ class MockTravelMerchant(MerchantBackend):
             if resolved is None:
                 raise ValueError(f"no listing {item.listing_id}")
             product = self.storefront.products[resolved]
+            new_price = round_money(item.new_price, product.currency)
+            context = await self.get_pricing_context(session, resolved)
+            if context is not None:
+                refuse_outside_range(resolved, new_price, context)
             before = product.price
             if currency is None:
                 currency = product.currency
             row = self._state_row(resolved)
             nightly_pace = (row.get("bookings_last_30d") or 0) / 30
-            margin_impact += (item.new_price - before) * nightly_pace * 7
+            margin_impact += (new_price - before) * nightly_pace * 7
             nightly_cost = self._nightly_cost(resolved)
             margin_before = margin_pct(before, nightly_cost)
-            margin_after = margin_pct(item.new_price, nightly_cost)
+            margin_after = margin_pct(new_price, nightly_cost)
             margins.append((margin_before, margin_after))
             margin_notes.append(
                 f"{resolved} margin: {margin_before}% → {margin_after}% "
                 f"({margin_after - margin_before:+.1f} pts)"
             )
             change_items.append(
-                ChangeItem(target=resolved, field="price", before=before, after=item.new_price)
+                ChangeItem(target=resolved, field="price", before=before, after=new_price)
             )
         return self.ledger.stage(
             kind=ChangeKind.PRICE_UPDATE,
@@ -653,7 +661,7 @@ class MockTravelMerchant(MerchantBackend):
             row = self._state_row(resolved)
             if item.action == "restock":
                 current: Any = int(row.get("rooms", _DEFAULT_ROOMS))
-                after: Any = current + (item.quantity or 0)
+                after: Any = current + item.quantity
                 field = "rooms"
             else:
                 after = "paused" if item.action == "pause" else "active"
@@ -676,20 +684,15 @@ class MockTravelMerchant(MerchantBackend):
     ) -> StagedChange:
         """A nightly-rate move for a date window, recorded as an override when applied;
         the base rate does not move."""
-        try:
-            window_days = max(
-                1,
-                (date.fromisoformat(promotion.ends) - date.fromisoformat(promotion.starts)).days
-                + 1,
-            )
-        except ValueError:
-            window_days = 7
+        window = date.fromisoformat(promotion.ends) - date.fromisoformat(promotion.starts)
+        window_days = window.days + 1
         # A move limited to some nights of the week earns that share of the week's pace.
         night_share = len(promotion.nights) / 7 if promotion.nights else 1.0
         items = []
         margin_impact = 0.0
         margins: list[tuple[float, float]] = []
         margin_notes: list[str] = []
+        pricing: dict[str, PricingContext] = {}
         currency: str | None = None
         for requested_id in promotion.listing_ids:
             listing_id = find_by_id(self.storefront.products, requested_id)
@@ -698,11 +701,15 @@ class MockTravelMerchant(MerchantBackend):
             product = self.storefront.products[listing_id]
             if currency is None:
                 currency = product.currency
+            if context := await self.get_pricing_context(session, listing_id):
+                pricing[listing_id] = context
             row = self._state_row(listing_id)
             nightly_pace = (row.get("bookings_last_30d") or 0) / 30
             discount_value = product.price * promotion.discount_pct / 100
             margin_impact -= discount_value * nightly_pace * window_days * night_share
-            promo_rate = round(product.price * (1 - promotion.discount_pct / 100), 2)
+            promo_rate = round_money(
+                product.price * (1 - promotion.discount_pct / 100), product.currency
+            )
             if promo_rate > 0:
                 nightly_cost = self._nightly_cost(listing_id)
                 margin_before = margin_pct(product.price, nightly_cost)
@@ -734,6 +741,7 @@ class MockTravelMerchant(MerchantBackend):
             margin_before_pct=margins[0][0] if len(margins) == 1 else None,
             margin_after_pct=margins[0][1] if len(margins) == 1 else None,
             guardrail_notes=margin_notes if len(margins) > 1 else None,
+            pricing=pricing,
         )
         self._promotion_windows[change.change_id] = {
             "starts": promotion.starts,
@@ -756,9 +764,19 @@ class MockTravelMerchant(MerchantBackend):
         return self.ledger.pending()
 
     async def apply_change(self, session: MerchantSessionContext, change_id: str) -> StagedChange:
-        applied = self.ledger.apply(change_id, actor=session.operator)
+        refuse_reversed_campaign(self._campaigns, self.ledger.get(change_id))
+        applied = self.ledger.apply(change_id, actor=session.operator, live_value=self._live_value)
         self._apply_to_live_state(applied)
         return applied
+
+    def _live_value(self, item: ChangeItem) -> Any:
+        return live_item_value(
+            item,
+            campaigns=self._campaigns,
+            listing=self._details,
+            delta_fields=("rooms",),
+            price_fields=("nightly_rate",),
+        )
 
     async def discard_change(
         self,
@@ -773,6 +791,9 @@ class MockTravelMerchant(MerchantBackend):
 
     def _apply_to_live_state(self, change: StagedChange) -> None:
         """Make an approved change visible in the shared traveler-facing state."""
+        if change.kind is ChangeKind.CAMPAIGN:
+            apply_campaign(self._campaigns, change)
+            return
         for item in change.items:
             product = self.storefront.products.get(item.target)
             if product is not None and change.kind in {
@@ -821,8 +842,6 @@ class MockTravelMerchant(MerchantBackend):
                         "change_id": change.change_id,
                     }
                 )
-            elif change.kind is ChangeKind.CAMPAIGN:
-                apply_campaign_item(self._campaigns, item)
 
     # ------------------------------------------------------------------
     # Merchant context

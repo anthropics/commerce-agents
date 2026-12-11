@@ -57,7 +57,7 @@ A deployment implements one abstract class per role; nothing else reaches its sy
 - A system that is not wired yet is a method that fails (merchant methods raise `ChangeNotApplicable` from
   `merchant_agent/changes.py`); the tool stays registered, so prompt bytes do not change. A system the business
   does not have at all is absent: an `enable_*` switch on the role's config turned off, which removes its tools
-  (`absent_tools()`), prompt lines, and grounding rule on all three paths, and the executor refuses those names;
+  (`absent_tools()`) and prompt lines on all three paths, and the executor refuses those names;
   the skills that need it are parked under `skills/_staged/`, and the bytes are then fixed for that deployment. `NotOffered` (`shopping_agent/backend.py`) is the narrower signal:
   one item or seller the store does not serve while the system itself is on.
 - `executor_class=` on `ShoppingAgent` / `MerchantAgent`, the SDK toolsets, and the MCP servers' `build_server`
@@ -75,7 +75,8 @@ built-in instance is `run_analysis` (commerce-merchant-operations). `ShoppingAge
 
 `model` runs the turn loop and `memory_model` the post-turn extraction (`BaseAgentConfig` in `commerce_common/config.py`);
 `analysis_model` runs the delegate, and `None` means `model` (`MerchantAgentConfig` in `merchant_agent/config.py`). The
-SDK runtimes copy `config.model` into the options; the manifests set `model:`. Choose the values with your own evals.
+SDK runtimes copy `config.model` and `thinking_effort` into the options; the manifests set `model.id` and `model.effort`.
+Choose the values with your own evals.
 
 ## Do not
 

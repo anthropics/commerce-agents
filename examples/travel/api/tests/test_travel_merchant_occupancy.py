@@ -1,8 +1,6 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
 
-from commerce_common.presentation import invalid_payload_prefix
-
 
 async def test_enrichment_fills_the_calendar_from_backend_data(merchant_executor):
     result = await merchant_executor.execute(
@@ -55,7 +53,7 @@ async def test_invalid_payloads_are_soft_errors(merchant_executor):
     )
     assert missing_window.is_error
     assert missing_window.result_text.startswith(
-        invalid_payload_prefix("present_occupancy_calendar")
+        "present_occupancy_calendar arguments were invalid — "
     )
 
     bad_dates = await merchant_executor.execute(

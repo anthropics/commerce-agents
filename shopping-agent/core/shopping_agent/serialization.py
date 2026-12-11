@@ -3,8 +3,8 @@
 
 """The payloads read tools hand the model, built once so every path returns the same
 bytes. The search header is the one runtime-authored line outside the fence: the result
-count and a fixed sentence on how to read the results as text matches (the zero-result
-form adds that ids resolve through get_product_details). Only the count varies."""
+count and a fixed statement of what the results are (the zero-result form adds that ids
+resolve through get_product_details). Only the count varies."""
 
 from __future__ import annotations
 
@@ -71,10 +71,8 @@ def product_details_payload(details: ProductDetails) -> dict[str, Any]:
 
 
 SEARCH_EMPTY_HEADER = (
-    "Search returned 0 results: nothing in the catalog matched this query. Run the "
-    "broader retry before telling the customer it is not carried, and do not present a "
-    "different product as the requested one. Search matches product text, not ids; "
-    "resolve a product id with get_product_details."
+    "Search returned 0 results: nothing in the catalog matched this query. Search matches "
+    "product text, not ids; a product id resolves through get_product_details."
 )
 
 
@@ -82,11 +80,9 @@ def search_result_header(count: int) -> str:
     if count == 0:
         return SEARCH_EMPTY_HEADER
     return (
-        f"Search returned {count} result(s): the catalog's closest text matches, "
-        "which can include related items rather than the exact thing searched for. "
-        "Treat a result as the requested item only if its title and attributes match; "
-        "if none do, the item was not found, and anything you offer instead is named "
-        "as a stand-in."
+        f"Search returned {count} result(s): the catalog's closest text matches. A result "
+        "whose title and attributes do not match the query is a related item, not the "
+        "thing searched for."
     )
 
 

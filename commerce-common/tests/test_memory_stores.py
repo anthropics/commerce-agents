@@ -4,6 +4,7 @@
 """The two stores, the purge contract, and the retention wrapper over either."""
 
 import stat
+import sys
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -59,6 +60,17 @@ async def test_upsert_replaces_by_key_and_search_matches_words(store):
     assert await store.delete_fact("u-1", "gift") and not await store.delete_fact("u-1", "gift")
 
 
+async def test_facts_are_copied_across_the_store_boundary(store):
+    passed = fact("shoe_size", "wears EU 42")
+    await store.upsert_facts("u-1", [passed])
+    passed.value = "wears EU 43"
+    (returned,) = await store.get_facts("u-1")
+    returned.value = "wears EU 44"
+    (matched,) = await store.search_facts("u-1", "shoe")
+    matched.value = "wears EU 45"
+    assert [f.value for f in await store.get_facts("u-1")] == ["wears EU 42"]
+
+
 async def test_clear_purges_one_subject_and_advances_only_their_generation(store):
     await store.upsert_facts("u-1", [fact("shoe_size")])
     await store.upsert_facts("u-2", [fact("shoe_size")])
@@ -71,6 +83,7 @@ async def test_clear_purges_one_subject_and_advances_only_their_generation(store
     assert (await store.purge_generation("u-3"), await store.purge_generation("u-1")) == (1, 2)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="owner-only file modes are POSIX")
 async def test_the_file_store_is_owner_only_and_keeps_purge_generations_across_instances(tmp_path):
     path = tmp_path / "memory.json"
     await JsonFileMemoryStore(path).upsert_facts("u-1", [fact("k")])

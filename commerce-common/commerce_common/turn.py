@@ -4,9 +4,10 @@
 """Pieces of the Messages API turn loop that both roles use the same way: reading the
 conversation (latest user text, the exchange memory extraction reads, compaction), running
 a round (:class:`StreamedRound`, eager dispatch, the test for a round that ends the turn on
-its chips), and recording it (host events, ``tool_result`` blocks, usage, the model-call
-log record). ``host_texts`` names messages the runtime itself appended as the user (a
-reminder); they never count as the user's words.
+its chips, the stop reasons that end it where it is), and recording it (host events,
+``tool_result`` blocks, usage, the model-call log record, the notice for a turn with no
+reply). ``host_texts`` names messages the runtime itself appended as the user (a reminder);
+they and the system-role context messages never count as the user's words.
 """
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
 
-from .presentation import CHIPS_TOOL, PresentationComponent, enrich_partial
+from .presentation import CHIPS_COMPONENT, CHIPS_TOOL, PresentationComponent, enrich_partial
 from .streaming import AgentEvent, ToolOutcome, parse_partial_json
 
 logger = logging.getLogger(__name__)
@@ -40,9 +41,36 @@ _EXCERPT_MAX_CHARS = 1200
 CLEARED_RESULT = "[result cleared from an earlier turn; call the tool again if it is needed]"
 # The result of a call whose streamed input never became JSON; the input is not echoed.
 UNREADABLE_INPUT_TEXT = (
-    "The arguments for this call did not arrive as valid JSON, so it was not run. "
-    "Send the call again."
+    "The arguments for this call did not arrive as complete JSON, so it was not run. "
+    "Send the call again, shorter if it was long."
 )
+# Stop reasons that end the turn where it is, tool calls in the round unexecuted: the
+# model declined the request, or the conversation outgrew its window.
+TURN_ENDING_STOP_REASONS = frozenset({"refusal", "model_context_window_exceeded"})
+
+
+def messages_api(client: Any, request: dict[str, Any]) -> Any:
+    """The Messages resource a turn-loop request goes to: the beta namespace when the
+    request names a beta (server-side context editing), the plain one otherwise, so a
+    default deployment calls the standard endpoint on every platform."""
+    return client.beta.messages if request.get("betas") else client.messages
+
+
+# What the person reads, as an ``error`` event, when the turn has no reply for them.
+NO_REPLY_NOTICES = {
+    "refusal": "That request was declined, so there is no reply to it. Ask another way, "
+    "or for something else.",
+    "model_context_window_exceeded": "This conversation has grown too long to continue. "
+    "Start a new one to pick up from here.",
+}
+EMPTY_REPLY_NOTICE = "No reply came back for that message. Send it again, or put it another way."
+_SHOWN_EVENT_TYPES = frozenset({"text_delta", "ui", "cart_update", "change_update"})
+
+
+def shows_reply(event: AgentEvent) -> bool:
+    """True for a host event that counts as a reply the person can see. The chips go out
+    ahead of the reply's text and answer nothing, so they do not count."""
+    return event.type in _SHOWN_EVENT_TYPES and event.data.get("component") != CHIPS_COMPONENT
 
 
 def _text_blocks(content: Any) -> list[str]:
@@ -101,6 +129,8 @@ def transcript_text(messages: list[dict[str, Any]], host_texts: Collection[str] 
     lines = []
     for message in messages:
         role = message.get("role", "")
+        if role not in ("user", "assistant"):
+            continue
         for text in _text_blocks(message.get("content")):
             if text and text not in host_texts:
                 lines.append(f"{role}: {text}")
@@ -176,8 +206,8 @@ class EagerDispatcher:
     parses at ``content_block_stop``, the call's arguments are final — the loop starts
     executing then, while the model writes the rest of the round, so tool time overlaps
     generation time. ``collect`` is the post-stream join: started calls are awaited,
-    anything the stream path missed (unparseable buffer, dispatch off) executes from the
-    final message's canonical args, and every call runs exactly once. ``cancel`` is the
+    anything the stream path did not start (dispatch off) executes from the final
+    message's canonical args, and every call runs at most once. ``cancel`` is the
     error and malformed-stream backstop; a started task must not outlive its turn."""
 
     def __init__(
@@ -208,14 +238,20 @@ class EagerDispatcher:
         self._tasks[tool_use_id] = settled
 
     async def collect(self, tool_uses: list[Any]) -> list[ToolOutcome]:
-        return await asyncio.gather(
-            *(
-                self._tasks[block.id]
-                if block.id in self._tasks
-                else self._execute(block.name, dict(block.input or {}))
-                for block in tool_uses
-            )
-        )
+        for block in tool_uses:
+            if block.id not in self._tasks:
+                self._tasks[block.id] = asyncio.ensure_future(
+                    self._execute(block.name, dict(block.input or {}))
+                )
+        return await asyncio.gather(*(self._tasks[block.id] for block in tool_uses))
+
+    def finished(self) -> dict[str, ToolOutcome]:
+        """The outcomes known so far by call id, for a turn closed before the join."""
+        return {
+            tool_use_id: task.result()
+            for tool_use_id, task in self._tasks.items()
+            if task.done() and not task.cancelled() and task.exception() is None
+        }
 
     def cancel(self) -> None:
         for task in self._tasks.values():
@@ -357,6 +393,12 @@ class StreamedRound:
             try:
                 raw = await anext(events)
             except StopAsyncIteration:
+                # A call cut off by max_tokens has no stop event, and the SDK fills its input
+                # with a partial parse, so it is answered as an error instead of run.
+                for tool in self.tools.values():
+                    if not tool.server and (not tool.closed or tool.parsed() is None):
+                        dispatcher.settle(tool.id, ToolOutcome.error(UNREADABLE_INPUT_TEXT))
+                        yield announce(tool.name, tool.id, {})
                 return
             except ValueError:
                 if not self.tool_open():
@@ -461,9 +503,10 @@ def log_model_call(
 ) -> None:
     """The record every model call writes, on the caller's logger and attributed to the
     calling line: at INFO the session's tag and the ids the caller passes, the model, the
-    stop reason, the usage, and the time taken; at DEBUG the request as sent and the
-    response as received. ``docs/safety.md`` says what the bodies contain and so what a
-    DEBUG log holds."""
+    stop reason, the usage, and the time taken, plus one line per context edit the server
+    reports applying (``clear_tool_results_above_tokens``) with what it cleared; at DEBUG
+    the request as sent and the response as received. ``docs/safety.md`` says what the
+    bodies contain and so what a DEBUG log holds."""
     tags = " ".join(
         f"{key}={value}" for key, value in {"session": session_tag(session_id), **ids}.items()
     )
@@ -480,6 +523,16 @@ def log_model_call(
         elapsed_ms(started),
         stacklevel=2,
     )
+    edits = getattr(getattr(response, "context_management", None), "applied_edits", None) or []
+    for edit in edits:
+        caller.info(
+            "context edited %s type=%s cleared_tool_uses=%s cleared_input=%s",
+            tags,
+            getattr(edit, "type", None),
+            getattr(edit, "cleared_tool_uses", None),
+            getattr(edit, "cleared_input_tokens", None),
+            stacklevel=2,
+        )
     if caller.isEnabledFor(logging.DEBUG):
         caller.debug("model request %s %s", tags, json.dumps(request, default=str), stacklevel=2)
         body = (
@@ -490,10 +543,48 @@ def log_model_call(
         caller.debug("model response %s %s", tags, body, stacklevel=2)
 
 
+def reply_notice(
+    stop_reason: str | None,
+    stop_details: Any,
+    replied: bool,
+    caller: logging.Logger,
+    session_id: str | None,
+) -> AgentEvent | None:
+    """The ``error`` event a turn closes on when it leaves the person nothing to read as
+    an answer, else None: the model declined (``refusal``; the category the API gave is
+    logged, its explanation is not), the conversation outgrew the window, or the turn
+    ended with no text and no component shown (a capped or low-effort round can come
+    back empty). Each case is a WARNING on ``caller`` with the session's tag, so a
+    decline is a record of its own and not only a stop reason on the call's line."""
+    if stop_reason in TURN_ENDING_STOP_REASONS:
+        caller.warning(
+            "turn ended by the model session=%s stop=%s category=%s",
+            session_tag(session_id),
+            stop_reason,
+            getattr(stop_details, "category", None),
+            stacklevel=2,
+        )
+        return AgentEvent.error(NO_REPLY_NOTICES[stop_reason])
+    if replied:
+        return None
+    caller.warning(
+        "turn ended with nothing shown session=%s stop=%s",
+        session_tag(session_id),
+        stop_reason,
+        stacklevel=2,
+    )
+    return AgentEvent.error(EMPTY_REPLY_NOTICE)
+
+
 def assistant_message(final: Any) -> dict[str, Any] | None:
-    """The final response as a message dict for the conversation, or None when empty."""
+    """The final response as a message dict for the conversation, or None when empty.
+    Every block goes back as it arrived, thinking blocks and their signatures included:
+    the models that sign them read them on the next request only unchanged. A thinking
+    block cut off before its signature is left out, because the API rejects it."""
     content = [
-        block.model_dump(exclude_none=True, exclude={"citations"}) for block in final.content
+        block.model_dump(exclude_none=True, exclude={"citations"})
+        for block in final.content
+        if block.type != "thinking" or block.signature
     ]
     return {"role": "assistant", "content": content} if content else None
 

@@ -34,7 +34,7 @@ Storefront (`scripts/smoke_chat.py --vertical retail` runs the same three turns)
 2. Compare the top two options for me — mostly care about space and ease of setup.
 3. The family one sounds right. Add it to my cart, and remind me what returns look like just in case.
 
-Portal (`scripts/smoke_chat.py --vertical retail --merchant`; the third turn is refused
+Portal (`scripts/smoke_chat.py --vertical retail --merchant`; the third turn applies nothing
 until the change is approved on its card, and the last two follow the approval):
 
 1. What needs my attention this morning?

@@ -11,7 +11,7 @@ Choose it when your host consumes a finished turn and the SDK's loop is what you
                             │  mcp__storefront__* calls
                             ▼
    your process   shopping_tools.py: in-process MCP server over ShoppingToolExecutor
-                  agent.py: make_options() builds the options; run_turn() grounds and collects
+                  agent.py: make_options() builds the options; run_turn() sends and collects
                   StorefrontBackend: MockRetail by default; yours in production
 ```
 
@@ -65,14 +65,14 @@ memory constructs `ShoppingToolset(memory_store=...)` itself and builds the opti
 
 - **UI arrives after the turn.** Presentation payloads are collected on the toolset and
   returned in `result.ui`; there is no partial-card stream.
-- **Turn close is a hook.** A post-tool-batch hook ends the turn on a closing component; on
-  an older CLI the model writes a closing line instead.
-- **Grounding is host-side.** `run_turn` runs the reads the order and catalog grounding rules
-  require and appends the results to the message; the terms rule stays a prompt rule.
+- **Earlier models are grounded by the host.** `run_turn` runs the reads the grounding rules
+  call for and appends the results to the message; the terms rule stays a prompt rule.
+- **Turn close is a hook.** On an earlier model, a post-tool-batch hook ends the turn on its
+  chips; on an older CLI the model writes a closing line instead.
 - **No Session context block.** The profile, saved memory, and cart arrive in the
   `get_preferences` result, and two tool descriptions are adapted to say so.
-- **Not applied here.** Memory extraction (call `toolset.memory`), `thinking_effort` (set
-  `options.effort`), and `enable_web_search` (add the CLI's web tool).
+- **Not applied here.** Memory extraction (call `toolset.memory`), `thinking_mode` (the
+  effort is passed as `options.effort`), and `enable_web_search` (add the CLI's web tool).
 - **No stray context.** `make_options` stops the CLI from loading any `CLAUDE.md` above the
   working directory.
 - **Messages go as written.** `make_options` sets `verbatim_prompts` and turns file mentions

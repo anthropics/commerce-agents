@@ -8,21 +8,32 @@ from commerce_common.prompt_assembly import (
     build_request_messages,
     build_system_blocks,
     context_clock,
+    context_heading,
+    context_message,
     with_eager_input,
     with_tool_cache_control,
 )
 
-CONTEXT = "# Session context\n<data>{}</data>"
+CONTEXT = context_heading("Session context") + "<data>{}</data>"
 
 
-def test_system_is_the_marked_static_block_then_the_context():
-    static, context = build_system_blocks("# Static identity and rules", CONTEXT)
-    assert static == {
-        "type": "text",
-        "text": "# Static identity and rules",
-        "cache_control": {"type": "ephemeral"},
+def test_system_is_the_marked_static_block_alone():
+    assert build_system_blocks("# Static identity and rules") == [
+        {
+            "type": "text",
+            "text": "# Static identity and rules",
+            "cache_control": {"type": "ephemeral"},
+        }
+    ]
+
+
+def test_the_context_is_a_system_role_message_whose_heading_makes_the_newest_current():
+    assert context_message(CONTEXT) == {
+        "role": "system",
+        "content": [{"type": "text", "text": CONTEXT}],
     }
-    assert context == {"type": "text", "text": CONTEXT}
+    assert CONTEXT.startswith("# Session context\n\n")
+    assert "replaces every earlier Session context block" in CONTEXT.splitlines()[2]
 
 
 def test_the_context_clock_is_the_hour_in_the_sessions_offset():
@@ -69,6 +80,7 @@ def test_tool_cache_control_empty_list_is_a_noop():
 def grown_conversation() -> list[dict]:
     return [
         {"role": "user", "content": "show me tents"},
+        context_message(CONTEXT),
         {"role": "assistant", "content": [{"type": "text", "text": "Here are two."}]},
         {
             "role": "user",
@@ -86,13 +98,13 @@ def test_marker_on_the_newest_persisted_block_only():
     assert results[-1]["cache_control"] == {"type": "ephemeral"}
     assert results[-1]["tool_use_id"] == "tu-2"
     assert "cache_control" not in results[0]
-    assert "cache_control" not in request[1]["content"][0]
-    assert request[0] == {"role": "user", "content": "show me tents"}
-    assert len(request) == 3
+    assert "cache_control" not in request[2]["content"][0]
+    assert request[:2] == [{"role": "user", "content": "show me tents"}, context_message(CONTEXT)]
+    assert len(request) == 4
 
 
 def test_string_content_is_lifted_without_mutating_history():
-    messages = grown_conversation()[:2] + [{"role": "user", "content": "cheaper?"}]
+    messages = grown_conversation()[:3] + [{"role": "user", "content": "cheaper?"}]
     request = build_request_messages(messages)
     assert request[-1]["content"] == [
         {"type": "text", "text": "cheaper?", "cache_control": {"type": "ephemeral"}}
@@ -138,19 +150,43 @@ def test_a_user_message_after_tool_results_goes_out_as_one_message():
         messages = grown_conversation() + [{"role": "user", "content": follow_up}]
         snapshot = copy.deepcopy(messages)
         request = build_request_messages(messages)
-        assert len(request) == 3 and messages == snapshot
+        assert len(request) == 4 and messages == snapshot
         content = request[-1]["content"]
         last = texts[-1] if follow_up is texts else {"type": "text", "text": follow_up}
         assert [block["type"] for block in content[:3]] == ["tool_result", "tool_result", "text"]
         assert content[-1] == last | {"cache_control": {"type": "ephemeral"}}
         assert _marked(request) == [content[-1]]
     unmarked = build_request_messages(messages, rolling_breakpoint=False)
-    assert len(unmarked) == 3 and unmarked[-1]["content"][2:] == texts
+    assert len(unmarked) == 4 and unmarked[-1]["content"][2:] == texts
+    # The next turn's context message follows the folded user message and takes the marker.
+    later = context_message(CONTEXT.format("later"))
+    request = build_request_messages(messages + [later])
+    assert len(request) == 5 and request[-1]["role"] == "system"
+    assert (
+        _marked(request) == [request[-1]["content"][0]]
+        and "cache_control" not in later["content"][0]
+    )
 
 
-def test_a_bare_first_call_is_sent_unmarked_and_unchanged():
-    messages = [{"role": "user", "content": "hello"}]
+def test_a_context_message_whose_turn_got_no_reply_is_left_out_once_a_user_message_follows():
+    """The API takes a system-role message only ahead of an assistant message or at the
+    end, so the context of a turn that produced nothing goes out while it is last and is
+    dropped from later requests; the history itself keeps it."""
+    stale = context_message(CONTEXT.format("stale"))
+    messages = [{"role": "user", "content": "hello"}, stale]
     assert build_request_messages(messages) == messages
+    messages += [{"role": "user", "content": "still there?"}, context_message(CONTEXT)]
+    snapshot = copy.deepcopy(messages)
+    request = build_request_messages(messages)
+    assert [m["role"] for m in request] == ["user", "system"] and messages == snapshot
+    assert [b["text"] for b in request[0]["content"]] == ["hello", "still there?"]
+    assert request[1] == context_message(CONTEXT) and _marked(request) == []
+
+
+def test_a_first_call_is_sent_unmarked_and_unchanged():
+    messages = [{"role": "user", "content": "hello"}, context_message(CONTEXT)]
+    assert build_request_messages(messages) == messages
+    assert build_request_messages(messages[:1]) == messages[:1]
 
 
 def test_rolling_breakpoint_off_sends_the_messages_unmarked():

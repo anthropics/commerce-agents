@@ -34,7 +34,7 @@ Storefront (`scripts/smoke_chat.py --vertical telecom` runs the same three turns
 2. Am I eligible to upgrade my ACME Phone 4 yet? Show me what I could move to, and what the trade-in credit and early-upgrade terms would get me.
 3. Switch me to the Unlimited plan and put it in my cart — and confirm there's no fee for changing plans mid-cycle.
 
-Portal (`scripts/smoke_chat.py --vertical telecom --merchant`; the third turn is refused
+Portal (`scripts/smoke_chat.py --vertical telecom --merchant`; the third turn applies nothing
 until the change is approved on its card, and the last two follow the approval):
 
 1. Show me churn by plan across the base. Which plan is bleeding, and since when?
@@ -65,8 +65,8 @@ Single prompts, each in a fresh session:
   is filled from products the session has seen, plus the subscriber's plan and usage.
 - `api/plan_mix.py`: registers `present_plan_mix` on the portal from `plan_mix_rows`.
 - `api/agent_config.py`: the two configs. The shopping one turns on `enable_disclosures`
-  and extends `policy_intent_terms`; the merchant one extends `metrics_intent_terms` and
-  puts the regulated fee fields in `protected_fields`.
+  and keeps the default `domain_rules` on account values; the merchant one puts the
+  regulated fee fields in `protected_fields`.
 - `api/main.py`: two demo profiles (subscriber `demo-user`, prospect `demo-user-2`),
   in-process memory seeded from `data/memory-seed.json`, the add-to-cart button route
   (devices and add-ons only), and `GET /api/account` for the storefront chrome.

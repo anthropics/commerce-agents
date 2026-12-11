@@ -1,13 +1,11 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
 
-from commerce_common.presentation import invalid_payload_prefix
-
 
 async def test_invalid_payload_is_a_soft_error(executor):
     result = await executor.execute("present_plan_comparison", {"plan_ids": ["just-one"]})
     assert result.is_error
-    assert result.result_text.startswith(invalid_payload_prefix("present_plan_comparison"))
+    assert result.result_text.startswith("present_plan_comparison arguments were invalid — ")
 
 
 async def test_matrix_rows_are_built_server_side(executor):

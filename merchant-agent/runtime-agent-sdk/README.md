@@ -12,7 +12,7 @@ what you build on.
                             │  mcp__merchant__* calls
                             ▼
    your process   merchant_tools.py: in-process MCP server over MerchantToolExecutor
-                  agent.py: make_options() builds the options; run_turn() grounds, reminds, collects
+                  agent.py: make_options() builds the options; run_turn() sends and collects
                   MerchantBackend: MockRetailMerchant by default; yours in production
 ```
 
@@ -78,18 +78,17 @@ way `agent.py` does.
 - **UI arrives after the turn.** Presentation payloads, including a staged change's preview
   card, are returned in `result.ui`; staged changes are read from
   `toolset.pending_host_approvals()` rather than a stream event.
-- **Turn close is a hook.** A post-tool-batch hook ends the turn on a closing component; on
-  an older CLI the model writes a closing line instead.
-- **Grounding is host-side.** `run_turn` runs the reads the metrics and queue grounding rules
-  require and appends the results to the message.
-- **Staging reminder is a second pass.** When a change request ends with nothing staged,
-  `run_turn` sends the follow-through reminder and merges the result.
+- **Earlier models are grounded by the host.** `run_turn` runs the reads the grounding rules
+  call for and appends the results to the message, and sends the staging reminder as a
+  second pass when a change request ends with nothing staged.
+- **Turn close is a hook.** On an earlier model, a post-tool-batch hook ends the turn on its
+  chips; on an older CLI the model writes a closing line instead.
 - **Analysis is a subagent.** With `enable_analysis` on, `run-analysis` runs over the read
   tools in its own context; the analysis budgets on the config do not apply to it.
 - **No Merchant context block.** Store context arrives in tool results (`get_business_snapshot`,
   `recall_memories`), and one tool description is adapted to say so.
-- **Not applied here.** Memory extraction (call `toolset.memory`) and `thinking_effort` (set
-  `options.effort`).
+- **Not applied here.** Memory extraction (call `toolset.memory`) and `thinking_mode` (the
+  effort is passed as `options.effort`).
 - **No stray context.** `make_options` stops the CLI from loading any `CLAUDE.md` above the
   working directory.
 - **Messages go as written.** `make_options` sets `verbatim_prompts` and turns file mentions

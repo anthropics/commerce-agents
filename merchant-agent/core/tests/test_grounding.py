@@ -12,6 +12,12 @@ from merchant_agent.grounding import GROUNDING_RULES, change_requested
 APPLY_TURN = "There's a price change we settled on yesterday, go ahead and put it through."
 
 
+@pytest.fixture
+def config(config):
+    """The rules stay off on the models that refuse a forced call."""
+    return config.model_copy(update={"model": "claude-opus-5"})
+
+
 def forced(config, text: str, state: MerchantSessionState | None = None) -> str | None:
     return first_forced_tool(GROUNDING_RULES, config, text, state or MerchantSessionState())
 

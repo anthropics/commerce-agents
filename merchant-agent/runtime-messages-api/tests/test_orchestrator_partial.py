@@ -53,7 +53,9 @@ async def test_a_digest_streams_entry_by_entry_with_listing_joins(make_agent, se
         [Listing(listing_id="L-202", title="Sprout Ceramic Planter", price=18.0)]
     )
     chunks = {0: chunked(DIGEST, '"headline": "2 left', 'a month"}')}
-    agent = make_agent([tool_calls_message(("present_digest", DIGEST), CHIPS)], chunks)
+    agent = make_agent(
+        [tool_calls_message(("present_digest", DIGEST), CHIPS), text_message("Two to see.")], chunks
+    )
     events = await collect_events(agent, "Give me the morning briefing", session, state)
     partials = [e for e in events if e.type == "ui_partial"]
     assert [len(p.data["payload"]["items"]) for p in partials] == [0, 1, 2]
@@ -62,7 +64,8 @@ async def test_a_digest_streams_entry_by_entry_with_listing_joins(make_agent, se
     ui, chips = [e for e in events if e.type == "ui"]
     assert ui.data["stream_id"] == partials[0].data["stream_id"] == "tu-1"
     assert chips.data["component"] == "suggestions"
-    assert len(agent.client.calls) == 1  # the chips in the same round closed the turn
+    # The chips went out in the card's round, and the reply's text in the one after it.
+    assert len(agent.client.calls) == 2 and events[-2].type == "text_delta"
 
 
 async def test_a_digest_entry_with_a_kind_the_schema_lacks_waits_for_validation(
@@ -113,7 +116,6 @@ async def test_a_metrics_card_waits_for_its_first_grounded_pick(make_agent, sess
     first = partials[0].data["payload"]
     assert first["period"] == "2026-06-19/2026-06-25"
     assert "note" not in first["metrics"][0] or first["metrics"][0]["note"] is None
-    # The dropped pick's note keeps the closing round.
     assert len(agent.client.calls) == 2
 
 
@@ -129,7 +131,10 @@ async def test_a_change_preview_renders_the_staged_record_before_the_headline(
     state.remember_change(change)
     payload = {"change_id": change.change_id, "headline": "Restock the planter by 40"}
     chunks = {0: chunked(payload, f'"{change.change_id}"', '"headline": "Restock')}
-    agent = make_agent([tool_calls_message(("present_change_preview", payload), CHIPS)], chunks)
+    agent = make_agent(
+        [tool_calls_message(("present_change_preview", payload), CHIPS), text_message("Staged.")],
+        chunks,
+    )
     events = await collect_events(agent, "Preview the restock", session, state)
     partials = [e for e in events if e.type == "ui_partial"]
     assert len(partials) == 1

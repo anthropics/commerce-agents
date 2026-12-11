@@ -15,24 +15,32 @@ from typing import Any
 
 from demo_common.merchant_fixtures import (
     FAMILY_CONTENT_FIELDS,
+    BucketValue,
     alert_counts,
-    apply_campaign_item,
+    apply_campaign,
+    bucket_ratio,
+    bucket_total,
     change_pct,
+    daily_series,
     family_pricing_context,
     filter_listings,
     is_browse,
+    listing_field,
+    live_item_value,
     load_campaigns,
     load_issues,
     margin_pct,
-    metric_window,
     named_ids,
     promotion_targets,
     rebase_daily,
     refuse_outside_range,
+    refuse_reversed_campaign,
     refuse_shared_content,
+    round_money,
     share_content,
     snapshot_of,
     stage_campaign,
+    window_for_period,
 )
 from demo_common.storefront_fixtures import load_json, refresh_family
 from merchant_agent import (
@@ -54,7 +62,6 @@ from merchant_agent import (
     MerchantAgentConfig,
     MerchantBackend,
     MerchantSessionContext,
-    MetricPoint,
     MetricSeries,
     OrderIssue,
     PriceUpdateItem,
@@ -66,6 +73,18 @@ from merchant_agent import (
 from shopping_agent import ProductDetails, SearchFilters, ShoppingSessionContext
 
 from .mock_retail import DATA_DIR, DELIVERY_ATTRIBUTE, LOW_STOCK_ATTRIBUTE, MockRetail
+
+# Every metric name the daily rows answer, with how its value is read from a bucket.
+_DAILY_METRIC_VALUES: dict[str, BucketValue] = {
+    "sales": bucket_total("sales"),
+    "revenue": bucket_total("sales"),
+    "orders": bucket_total("orders"),
+    "traffic": bucket_total("traffic"),
+    "conversion": bucket_ratio("orders", "traffic", pct=True),
+    "conversion_rate": bucket_ratio("orders", "traffic", pct=True),
+    "average_order_value": bucket_ratio("sales", "orders"),
+    "aov": bucket_ratio("sales", "orders"),
+}
 
 
 class MockRetailMerchant(MerchantBackend):
@@ -204,19 +223,16 @@ class MockRetailMerchant(MerchantBackend):
         return {
             "sales": [{"date": r["date"], "value": round(r["sales"], 2)} for r in rows],
             "orders": [{"date": r["date"], "value": float(r["orders"])} for r in rows],
+            # A day with no traffic or no orders has no rate to plot and is left out.
             "conversion": [
-                {
-                    "date": r["date"],
-                    "value": round(r["orders"] / r["traffic"] * 100, 2) if r["traffic"] else 0.0,
-                }
+                {"date": r["date"], "value": round(r["orders"] / r["traffic"] * 100, 2)}
                 for r in rows
+                if r["traffic"]
             ],
             "average_order_value": [
-                {
-                    "date": r["date"],
-                    "value": round(r["sales"] / r["orders"], 2) if r["orders"] else 0.0,
-                }
+                {"date": r["date"], "value": round(r["sales"] / r["orders"], 2)}
                 for r in rows
+                if r["orders"]
             ],
         }
 
@@ -324,38 +340,16 @@ class MockRetailMerchant(MerchantBackend):
         segment: str | None = None,
     ) -> MetricSeries:
         del session
-        current, _, label = metric_window(self._daily, period or "last_30_days")
+        current, _, label, window_note = window_for_period(self._daily, period, "last_30_days")
         cleaned = metric.strip().lower().replace(" ", "_")
         segment_cleaned = (segment or "").strip().lower().replace(" ", "-") or None
-
-        def value_for(rows: list[dict[str, Any]]) -> float:
-            # Ratio metrics are recomputed from the bucket's totals.
-            sales = sum(r["sales"] for r in rows)
-            orders = sum(r["orders"] for r in rows)
-            traffic = sum(r["traffic"] for r in rows)
-            if segment_cleaned in {"kids-room", "kids_room"} and cleaned in {"sales", "revenue"}:
-                return round(sum(r["kids_room_sales"] for r in rows), 2)
-            if cleaned in {"sales", "revenue"}:
-                return round(sales, 2)
-            if cleaned == "orders":
-                return float(orders)
-            if cleaned == "traffic":
-                return float(traffic)
-            if cleaned in {"conversion", "conversion_rate"}:
-                return round(orders / traffic * 100, 2) if traffic else 0.0
-            if cleaned in {"average_order_value", "aov"}:
-                return round(sales / orders, 2) if orders else 0.0
-            return round(sales, 2)
-
-        if granularity == "week":
-            points = [
-                MetricPoint(
-                    date=current[start]["date"], value=value_for(current[start : start + 7])
-                )
-                for start in range(0, len(current), 7)
-            ]
-        else:
-            points = [MetricPoint(date=row["date"], value=value_for([row])) for row in current]
+        value_for = _DAILY_METRIC_VALUES.get(cleaned)
+        by_segment = None
+        if segment_cleaned in {"kids-room", "kids_room"} and cleaned in {"sales", "revenue"}:
+            by_segment = bucket_total("kids_room_sales")  # the one series the rows split out
+        points, untracked = daily_series(
+            current, value_for, granularity, segment=segment_cleaned, by_segment=by_segment
+        )
         unit = (
             self._currency
             if cleaned in {"sales", "revenue", "average_order_value", "aov"}
@@ -368,6 +362,7 @@ class MockRetailMerchant(MerchantBackend):
             period=label,
             segment=segment_cleaned,
             points=points,
+            note=untracked or window_note,
         )
 
     async def get_campaign_performance(
@@ -401,7 +396,7 @@ class MockRetailMerchant(MerchantBackend):
                 session_id=session.session_id, user_id="merchant-portal"
             )
             products = await self.storefront.search_products(
-                shopper, query, SearchFilters(), limit=max(limit, 8)
+                shopper, query, SearchFilters(), limit=len(self.storefront.products)
             )
             listings = [listing for p in products if (listing := self._listing(p.product_id))]
         return filter_listings(
@@ -415,6 +410,9 @@ class MockRetailMerchant(MerchantBackend):
         self, session: MerchantSessionContext, listing_id: str
     ) -> ListingDetails | None:
         del session
+        return self._details(listing_id)
+
+    def _details(self, listing_id: str) -> ListingDetails | None:
         product = self._product(listing_id)
         listing = self._listing(listing_id) if product else None
         if product is None or listing is None:
@@ -549,7 +547,7 @@ class MockRetailMerchant(MerchantBackend):
             ChangeItem(
                 target=listing.listing_id,
                 field=name,
-                before=getattr(listing, name, listing.attributes.get(name)),
+                before=listing_field(listing, name),
                 after=value,
             )
             for name, value in fields.items()
@@ -587,7 +585,8 @@ class MockRetailMerchant(MerchantBackend):
                 # The executor holds this first; a price lives on the variants.
                 raise ValueError(f"{product.product_id} is priced per variant")
             resolved = product.product_id
-            refuse_outside_range(resolved, item.new_price, self._pricing_context(product))
+            new_price = round_money(item.new_price, product.currency)
+            refuse_outside_range(resolved, new_price, self._pricing_context(product))
             before = product.price
             if currency is None:
                 currency = product.currency
@@ -597,16 +596,16 @@ class MockRetailMerchant(MerchantBackend):
             if unit_cost is None:
                 costed = False  # a margin figure is never computed from an assumed cost
             else:
-                margin_impact += (item.new_price - before) * pace * 7
+                margin_impact += (new_price - before) * pace * 7
                 margin_before = margin_pct(before, unit_cost)
-                margin_after = margin_pct(item.new_price, unit_cost)
+                margin_after = margin_pct(new_price, unit_cost)
                 margins.append((margin_before, margin_after))
                 margin_notes.append(
                     f"{resolved} margin: {margin_before}% → {margin_after}% "
                     f"({margin_after - margin_before:+.1f} pts)"
                 )
             change_items.append(
-                ChangeItem(target=resolved, field="price", before=before, after=item.new_price)
+                ChangeItem(target=resolved, field="price", before=before, after=new_price)
             )
         return self.ledger.stage(
             kind=ChangeKind.PRICE_UPDATE,
@@ -638,7 +637,7 @@ class MockRetailMerchant(MerchantBackend):
             if item.action == "restock":
                 if product.has_options:
                     raise ValueError(f"{resolved} is restocked per variant")
-                after: Any = current + (item.quantity or 0)
+                after: Any = current + item.quantity
                 field = "stock"
             else:
                 after = "paused" if item.action == "pause" else "active"
@@ -679,7 +678,9 @@ class MockRetailMerchant(MerchantBackend):
             pace = (row.get("sales_last_30d") or 0) / 30
             discount_value = product.price * promotion.discount_pct / 100
             margin_impact -= discount_value * pace * 7
-            promo_price = round(product.price * (1 - promotion.discount_pct / 100), 2)
+            promo_price = round_money(
+                product.price * (1 - promotion.discount_pct / 100), product.currency
+            )
             unit_cost = row.get("unit_cost") or 0.0
             if unit_cost and promo_price > 0:
                 margin_before = margin_pct(product.price, unit_cost)
@@ -709,6 +710,7 @@ class MockRetailMerchant(MerchantBackend):
             margin_before_pct=margins[0][0] if len(margins) == 1 else None,
             margin_after_pct=margins[0][1] if len(margins) == 1 else None,
             guardrail_notes=margin_notes if len(margins) > 1 else None,
+            pricing={product.product_id: self._pricing_context(product) for product in targets},
         )
 
     async def stage_campaign(
@@ -723,9 +725,19 @@ class MockRetailMerchant(MerchantBackend):
         return self.ledger.pending()
 
     async def apply_change(self, session: MerchantSessionContext, change_id: str) -> StagedChange:
-        applied = self.ledger.apply(change_id, actor=session.operator)
+        refuse_reversed_campaign(self._campaigns, self.ledger.get(change_id))
+        applied = self.ledger.apply(change_id, actor=session.operator, live_value=self._live_value)
         self._apply_to_live_state(applied)
         return applied
+
+    def _live_value(self, item: ChangeItem) -> Any:
+        return live_item_value(
+            item,
+            campaigns=self._campaigns,
+            listing=self._details,
+            delta_fields=("stock",),
+            price_fields=("promotion_price",),
+        )
 
     async def discard_change(
         self,
@@ -739,6 +751,9 @@ class MockRetailMerchant(MerchantBackend):
         """Write an applied change through to the shared catalog. An applied promotion is
         recorded on the product as a ``promotion`` attribute the storefront and portal show;
         the standing price stays, since the discount applies at checkout in this store."""
+        if change.kind is ChangeKind.CAMPAIGN:
+            apply_campaign(self._campaigns, change)
+            return
         for item in change.items:
             product = self._product(item.target)
             if product is not None and change.kind is ChangeKind.PROMOTION:
@@ -800,8 +815,6 @@ class MockRetailMerchant(MerchantBackend):
                         "long_description",
                     }:
                         row["content_quality"] = "good"
-            elif change.kind is ChangeKind.CAMPAIGN:
-                apply_campaign_item(self._campaigns, item)
 
     # ------------------------------------------------------------------
     # Analysis queries

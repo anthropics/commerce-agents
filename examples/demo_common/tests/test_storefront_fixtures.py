@@ -14,6 +14,7 @@ from demo_common.storefront_fixtures import (
     rank_products,
     redate_in_flight_orders,
     search_help,
+    unavailable_detail,
     within_price_and_rating,
 )
 from shopping_agent import Policy, ProductDetails, SearchFilters
@@ -143,6 +144,21 @@ def test_session_carts_keep_sessions_apart():
     assert carts.cart("s-1").items == []
 
 
+def test_a_repriced_product_reprices_its_cart_line():
+    stove = product("P-4", "Camp stove", 40.0, 4.5)
+    carts = SessionCarts()
+    assert carts.put("s-1", stove, 2).subtotal == 80.0
+    # The merchant side changes the shared catalog record in place.
+    stove.price = 44.0
+    stove.title = "Camp stove, two burner"
+    [line] = carts.cart("s-1").items
+    assert (line.price, line.title, line.line_total) == (44.0, "Camp stove, two burner", 88.0)
+    assert carts.cart("s-1").subtotal == 88.0
+    # A record that sells out after the add keeps its line, at the current price.
+    stove.in_stock = False
+    assert carts.cart("s-1").items[0].price == 44.0
+
+
 def test_a_family_fixture_fills_its_variants_and_derives_its_options(tmp_path):
     catalog = {
         "store_name": "ACME",
@@ -196,6 +212,14 @@ def test_a_family_fixture_fills_its_variants_and_derives_its_options(tmp_path):
     assert find_product(listings, variants, "P-2") is family
     assert find_product(listings, variants, "P-9") is None
     assert option_text(family) == "length regular long" and option_text(long) == ""
+    assert (
+        unavailable_detail(long, family) == "P-2-L is out of stock; in-stock variants of P-2: P-2-R"
+    )
+    assert unavailable_detail(long, None) == "P-2-L is out of stock"
+    in_travel_terms = unavailable_detail(
+        long, family, state="has no availability", alternatives="available options"
+    )
+    assert in_travel_terms == "P-2-L has no availability; available options of P-2: P-2-R"
 
     carts = SessionCarts()
     [line] = carts.put("s1", long, 1).items

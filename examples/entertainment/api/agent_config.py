@@ -9,51 +9,7 @@ from demo_common import host_approval_default
 from merchant_agent import MerchantAgentConfig
 from shopping_agent import ShoppingAgentConfig
 
-_SHOPPING_DEFAULTS = ShoppingAgentConfig()
 _MERCHANT_DEFAULTS = MerchantAgentConfig()
-
-# Ticketing vocabulary added to the policy-grounding lexicon.
-_POLICY_TERMS = (
-    "service fee",
-    "facility fee",
-    "processing fee",
-    "all-in",
-    "face value",
-    "hold",
-    "holds",
-    "hold timer",
-    "waitlist",
-    "return offer",
-    "claim window",
-    "transfer",
-    "transfers",
-    "resale",
-    "value score",
-    "sold out",
-    "rescheduled",
-    "postponed",
-    "barcode",
-    "will-call",
-    "accessible seating",
-)
-
-# Promoter vocabulary added to the metrics-grounding lexicon.
-_METRICS_TERMS = (
-    "sell-through",
-    "sell through",
-    "sellthrough",
-    "pacing",
-    "pace",
-    "on-sale",
-    "on sale",
-    "gross",
-    "tickets sold",
-    "ticket sales",
-    "waitlist",
-    "holds",
-    "allocation",
-    "tier",
-)
 
 # The itemized fee lines and the face value: the fee breakdown is a disclosure, and face
 # value moves only through the price-update path that keeps the itemization summing to
@@ -74,10 +30,17 @@ def build_shopping_config() -> ShoppingAgentConfig:
             "knows the room: upfront about fees and about what is left, and never in a hurry "
             "to sell"
         ),
+        domain_rules=(
+            "In your text and in every component field, name only neighborhoods, "
+            "landmarks, and public spaces; describe the kind of place instead of naming a "
+            "real venue or business.",
+            "Account values in the Session context block (tickets held, holds, waitlist "
+            "places, transfers) are computed by the store's systems: report them as given, "
+            "and do not promise an entitlement the context or a tool result does not state.",
+        ),
         enable_disclosures=True,
         # Matches the engine's per-event hold cap.
         max_quantity_per_item=8,
-        policy_intent_terms=_SHOPPING_DEFAULTS.policy_intent_terms + _POLICY_TERMS,
     )
 
 
@@ -86,6 +49,5 @@ def build_merchant_config(store_name: str) -> MerchantAgentConfig:
         brand_name=store_name,
         require_host_approval=host_approval_default(),
         approval_surface="the Approve button on the change preview card",
-        metrics_intent_terms=_MERCHANT_DEFAULTS.metrics_intent_terms + _METRICS_TERMS,
         protected_fields=_MERCHANT_DEFAULTS.protected_fields + _PROTECTED_FIELDS,
     )

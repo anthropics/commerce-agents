@@ -47,10 +47,9 @@ def build_analysis_tool_definition() -> dict[str, Any]:
     return {
         "name": ANALYSIS_TOOL,
         "description": (
-            "Compute an answer over the store's data for a question that needs "
-            "computing: which segment drove a change, how two metrics relate, which "
-            "listings make up a movement. It renders its own metrics card. For a figure "
-            "one read answers, use the read."
+            "Compute an answer over the store's data from your brief; returns a headline, "
+            "findings, figures, and caveats, and shows them to the operator as a metrics "
+            "card."
         ),
         "input_schema": {
             "type": "object",
@@ -342,8 +341,5 @@ def summarize_result_for_model(result: AnalysisResult) -> dict[str, Any]:
             }
             for series in result.derived_series
         ]
-    summary["note"] = (
-        "Already rendered as a metrics card for the operator — reference the findings, "
-        "do not restate the numbers."
-    )
+    summary["note"] = "Shown to the operator as a metrics card: headline, findings, and figures."
     return summary

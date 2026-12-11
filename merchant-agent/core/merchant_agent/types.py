@@ -9,11 +9,12 @@ models in their MerchantBackend implementation.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from enum import StrEnum
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationInfo, field_validator
+from pydantic_core import PydanticCustomError
 
 from commerce_common.types import ClockContext, remember
 
@@ -299,6 +300,8 @@ class Campaign(BaseModel):
     name: str
     status: Literal["draft", "active", "paused", "ended"]
     objective: str | None = None
+    audience: str | None = None
+    copy_text: str | None = None
     channel: str | None = None
     budget: float
     spend: float | None = None
@@ -332,12 +335,44 @@ class PriceUpdateItem(BaseModel):
 
 
 class InventoryActionItem(BaseModel):
-    """A restock names a plain listing or a variant; a pause or reactivation may also
-    name a family, which takes every variant off sale or back on."""
+    """A restock names a plain listing or a variant and adds at least one unit; a pause
+    or reactivation may also name a family, which takes every variant off sale or back
+    on, and carries no quantity whatever the call sent."""
 
     listing_id: str
     action: Literal["restock", "pause", "activate"]
-    quantity: int | None = Field(default=None, ge=0)
+    quantity: int | None = Field(default=None, ge=1, validate_default=True)
+
+    @field_validator("quantity", mode="before")
+    @classmethod
+    def _restock_adds_units(cls, quantity: Any, info: ValidationInfo) -> Any:
+        if info.data.get("action") != "restock":
+            return None
+        if quantity is None or isinstance(quantity, bool):
+            raise PydanticCustomError(
+                "restock_quantity", "a restock needs a quantity of at least 1"
+            )
+        return quantity
+
+
+def _iso_day_in_window_order(value: str | None, info: ValidationInfo) -> str | None:
+    """A draft's ``starts`` or ``ends``: written YYYY-MM-DD, with ``ends`` on ``starts``
+    or later, so a backend can take the window as given. None passes where the draft
+    leaves a date optional."""
+    if value is None:
+        return None
+    try:
+        day = date.fromisoformat(value)
+    except ValueError:
+        day = None
+    if day is None or day.isoformat() != value:
+        raise PydanticCustomError("iso_date", "not an ISO date (YYYY-MM-DD)")
+    starts = info.data.get("starts")
+    if info.field_name == "ends" and starts is not None and day < date.fromisoformat(starts):
+        raise PydanticCustomError(
+            "date_order", "{ends} is before starts {starts}", {"ends": value, "starts": starts}
+        )
+    return value
 
 
 class PromotionDraft(BaseModel):
@@ -352,9 +387,12 @@ class PromotionDraft(BaseModel):
     ends: str
     nights: list[Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]] | None = None
 
+    _window_in_order = field_validator("starts", "ends")(_iso_day_in_window_order)
+
 
 class CampaignDraft(BaseModel):
-    """A campaign to create, or a budget/copy change to an existing one (``campaign_id``)."""
+    """A campaign to create, or a change to the fields of an existing one (``campaign_id``).
+    An optional field sent blank is a field the draft leaves unset."""
 
     campaign_id: str | None = None
     name: str = Field(max_length=80)
@@ -364,6 +402,15 @@ class CampaignDraft(BaseModel):
     copy_text: str | None = Field(default=None, max_length=600)
     starts: str | None = None
     ends: str | None = None
+
+    @field_validator(
+        "campaign_id", "objective", "audience", "copy_text", "starts", "ends", mode="before"
+    )
+    @classmethod
+    def _blank_is_unset(cls, value: Any) -> Any:
+        return None if isinstance(value, str) and not value.strip() else value
+
+    _window_in_order = field_validator("starts", "ends")(_iso_day_in_window_order)
 
 
 # ---------------------------------------------------------------------------
@@ -395,7 +442,7 @@ class ActorKind(StrEnum):
 
 class ChangeItem(BaseModel):
     """One field-level diff inside a staged change. ``target`` identifies the affected
-    record (a listing id, a campaign id, a promotion name)."""
+    record (a listing or variant id, or a campaign id)."""
 
     target: str
     field: str

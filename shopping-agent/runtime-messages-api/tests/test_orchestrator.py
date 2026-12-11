@@ -118,7 +118,8 @@ GUIDE_CHUNKS = {
 async def test_a_guide_streams_its_title_then_each_closed_section(make_agent, session, state):
     chips = ("present_suggestions", {"suggestions": ["Show freestanding tents"]})
     agent = make_agent(
-        [tool_calls_message(("present_guide", GUIDE_INPUT), chips)], chunks=GUIDE_CHUNKS
+        [tool_calls_message(("present_guide", GUIDE_INPUT), chips), text_message("Pick rock.")],
+        chunks=GUIDE_CHUNKS,
     )
     events = await collect_events(agent, "how do I pitch a tent on rock", session, state)
     partials = [e for e in events if e.type == "ui_partial"]
@@ -128,8 +129,8 @@ async def test_a_guide_streams_its_title_then_each_closed_section(make_agent, se
     guide, suggestions = [e for e in events if e.type == "ui"]
     assert "suggestions" not in guide.data["payload"]
     assert suggestions.data["payload"]["suggestions"] == ["Show freestanding tents"]
-    # The chips went out in the card's round and closed the turn: one model call.
-    assert len(agent.client.calls) == 1
+    # The chips went out in the card's round, and the reply's text in the one after it.
+    assert len(agent.client.calls) == 2 and events[-2].type == "text_delta"
 
 
 # -- account prefetch ----------------------------------------------------------------
@@ -204,7 +205,7 @@ async def test_a_turn_closed_mid_round_leaves_no_unpaired_tool_use(make_agent, s
         if block.get("type") == "tool_result"
     ]
     assert len(results) == len(tool_uses)
-    assert messages[-1]["role"] == "user"
+    assert messages[-1]["role"] != "assistant"
 
 
 async def test_a_call_that_finished_before_the_close_keeps_its_real_result(

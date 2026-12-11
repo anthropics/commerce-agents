@@ -4,7 +4,6 @@
 """Routes, gates, and merchant writes every vertical honors; each test_contract.py star-imports it."""
 
 import asyncio
-import inspect
 import re
 from collections.abc import Iterable
 from datetime import date, timedelta
@@ -20,8 +19,12 @@ from commerce_common.memory import InMemoryMemoryStore
 from commerce_common.types import MemoryFact
 from demo_common import (
     SESSION_HEADER,
+    MemorySeeder,
+    SessionStore,
     build_merchant_router,
+    build_storefront_host,
 )
+from demo_common.merchant_fixtures import round_money
 from demo_common.storefront_fixtures import load_catalog, load_json
 from demo_common.tests.fixtures import showcase_products, start_operator, start_shopper
 from merchant_agent import (
@@ -29,12 +32,14 @@ from merchant_agent import (
     CampaignDraft,
     ChangeNotApplicable,
     ChangeStatus,
+    GuardrailViolation,
     InventoryActionItem,
+    MerchantSessionState,
     PriceUpdateItem,
     PromotionDraft,
 )
 from merchant_agent_runtime import MerchantAgent
-from shopping_agent import SearchFilters, ShoppingSessionContext
+from shopping_agent import SearchFilters, ShoppingSessionContext, ShoppingSessionState
 
 IDENTITY_FIELDS = {"user_id", "session_id", "merchant_id", "operator"}
 STOREFRONT_PUBLIC = {
@@ -188,6 +193,32 @@ def test_merchant_session_binds_the_server_held_identity(portal):
     fresh = client.post("/api/merchant/reset", json={}, headers=headers).json()["session_id"]
     assert client.get("/api/merchant/overview", headers=headers).status_code == 401
     assert client.get("/api/merchant/overview", headers={SESSION_HEADER: fresh}).status_code == 200
+
+
+def test_shopper_sessions_are_kept_in_the_store_handed_to_the_builder(main):
+    store = SessionStore(ShoppingSessionState)
+    host = build_storefront_host(
+        title="Contract",
+        example_root=main.DATA_DIR.parent,
+        backend=main.backend,
+        agent=main.agent,
+        memory_seeder=MemorySeeder(main.DATA_DIR / "memory-seed.json"),
+        sessions=store,
+    )
+    token = start_shopper(TestClient(host.app, base_url="http://localhost"))[SESSION_HEADER]
+    assert store.require(token).user_id == "demo-user"
+    assert host.sessions is store
+
+
+def test_operator_sessions_are_kept_in_the_store_handed_to_the_router(
+    make_storefront, make_merchant_router, merchant_identity
+):
+    store = SessionStore(MerchantSessionState)
+    app = FastAPI()
+    router = make_merchant_router(make_storefront(), InMemoryMemoryStore(), store)
+    app.include_router(router, prefix="/api/merchant")
+    token = start_operator(TestClient(app, base_url="http://localhost"))[SESSION_HEADER]
+    assert store.require(token).user_id == merchant_identity.merchant_id
 
 
 # -- host hardening --------------------------------------------------------------------
@@ -374,6 +405,7 @@ def test_preview_card_buttons_report_a_hold_apart_from_an_apply(
     agent = MerchantAgent(
         backend=merchant, config=merchant.config, memory_store=InMemoryMemoryStore()
     )
+    sessions = SessionStore(MerchantSessionState)
     app = FastAPI()
     router = build_merchant_router(
         storefront=backend,
@@ -381,14 +413,11 @@ def test_preview_card_buttons_report_a_hold_apart_from_an_apply(
         agent=agent,
         identity=merchant_identity,
         example_dir="contract",
+        sessions=sessions,
     )
     app.include_router(router, prefix="/api/merchant")
     client = TestClient(app, base_url="http://localhost", client=LOOPBACK)
     headers = start_operator(client)
-    apply_route = next(
-        r for r in _routes(app) if r.path.endswith("/changes/{change_id:path}/apply")
-    )
-    sessions = inspect.getclosurevars(_dependency_of(apply_route)).nonlocals["store"]
 
     def stored():
         return sessions.require(headers[SESSION_HEADER])
@@ -492,6 +521,38 @@ async def test_snapshot_periods_end_before_boot_and_compare_to_the_prior_block(
     assert (end - start).days == (prior_end - prior_start).days == 29
     assert prior_end == start - timedelta(days=1)
     assert monthly.sales_change_pct is not None
+
+
+async def test_a_period_the_store_cannot_answer_falls_back_and_says_so(merchant, operator_session):
+    weekly = await merchant.get_business_snapshot(operator_session)
+    for period in (None, "last_7_days", "30d", "quarter", weekly.period):
+        assert (await merchant.get_business_snapshot(operator_session, period)).note is None
+    odd = await merchant.get_business_snapshot(operator_session, "last_fortnight")
+    assert (odd.period, odd.sales) == (weekly.period, weekly.sales)
+    assert odd.note == "period not recognized; showing the last 7 days"
+    monthly = await merchant.query_metrics(operator_session, "sales")
+    stale = await merchant.query_metrics(operator_session, "sales", "1999-01-01/1999-01-07")
+    assert (stale.period, stale.points) == (monthly.period, monthly.points)
+    assert (
+        monthly.note is None and stale.note == "no data for that period; showing the last 30 days"
+    )
+
+
+async def test_a_metric_the_store_does_not_track_or_split_answers_empty_with_a_note(
+    main, merchant, operator_session
+):
+    rows = load_json(main.DATA_DIR, "merchant_metrics.json")["daily"][-7:]
+    traffic = await merchant.query_metrics(operator_session, "traffic", "last_7_days")
+    assert [point.value for point in traffic.points] == [float(row["traffic"]) for row in rows]
+    assert traffic.note is None
+    untracked = await merchant.query_metrics(operator_session, "returns_rate", "last_7_days")
+    assert (untracked.metric, untracked.points) == ("returns_rate", [])
+    assert untracked.note == "the store does not report this metric"
+    unsplit = await merchant.query_metrics(
+        operator_session, "traffic", "last_7_days", segment="zz-nope"
+    )
+    assert (unsplit.segment, unsplit.points) == ("zz-nope", [])
+    assert unsplit.note == "the store does not report this metric by that segment"
 
 
 async def test_campaigns_and_issues_land_in_the_same_week_as_the_snapshot(
@@ -648,19 +709,142 @@ async def test_unknown_ids_are_refused_on_every_staging_path(merchant, operator_
         )
     with pytest.raises(ValueError, match="no listing ZZ-NOPE"):
         await merchant.stage_promotion(operator_session, promotion)
+    with pytest.raises(ValueError, match="no campaign ZZ-NOPE"):
+        await merchant.stage_campaign(
+            operator_session, CampaignDraft(campaign_id="ZZ-NOPE", name="Ghost", budget=1.0)
+        )
     assert await merchant.get_pending_changes(operator_session) == []
 
 
-async def test_campaign_previews_carry_budget_audience_and_copy(merchant, operator_session):
-    draft = CampaignDraft(
-        name="Spring", budget=120.0, audience="lapsed buyers", copy_text="Back in stock."
+def plain_listing(merchant):
+    """An active listing that is neither a family nor a variant, so a price names it as is."""
+    return next(
+        listing
+        for listing in merchant.all_listings()
+        if listing.status == "active" and not listing.has_options and listing.variant_of is None
     )
-    change = await merchant.stage_campaign(operator_session, draft)
-    assert [(item.field, item.after) for item in change.items] == [
-        ("budget", 120.0),
-        ("audience", "lapsed buyers"),
-        ("copy_text", "Back in stock."),
+
+
+async def test_a_derived_price_stages_and_applies_at_the_currency_minor_unit(
+    merchant, operator_session
+):
+    listing = plain_listing(merchant)
+    asked = listing.price * 1.03 + 0.0037  # more decimals than the currency settles in
+    change = await merchant.stage_price_update(
+        operator_session, [PriceUpdateItem(listing_id=listing.listing_id, new_price=asked)]
+    )
+    staged = change.items[0].after
+    assert staged == round_money(asked, change.currency)
+    assert staged != asked
+    await merchant.apply_change(operator_session, change.change_id)
+    assert (await merchant.get_listing(operator_session, listing.listing_id)).price == staged
+    promotion = await merchant.stage_promotion(
+        operator_session,
+        PromotionDraft(
+            name="Contract",
+            listing_ids=[listing.listing_id],
+            discount_pct=12.5,
+            starts="2026-09-01",
+            ends="2026-09-07",
+        ),
+    )
+    for item in promotion.items:
+        assert item.after == round_money(item.after, promotion.currency)
+
+
+async def test_every_reported_price_floor_says_it_rests_on_cost(merchant, operator_session):
+    floors = 0
+    for listing in merchant.all_listings():
+        context = await merchant.get_pricing_context(operator_session, listing.listing_id)
+        for priced in (context, *context.variants):
+            if priced.min_price is not None:
+                floors += 1
+                assert priced.min_price_basis == "cost", priced.listing_id
+    assert floors
+
+
+async def test_campaign_changes_stage_an_item_per_field_and_apply_into_the_collection(
+    merchant, operator_session
+):
+    campaigns = await merchant.get_campaign_performance(operator_session)
+    existing = next(c for c in campaigns if c.budget + 50 <= merchant.config.max_campaign_budget)
+    # A new campaign stages its creation, its name, and each field the draft sets, under
+    # an id past the collection and anything pending.
+    draft = CampaignDraft(
+        name="Spring",
+        budget=120.0,
+        audience="lapsed buyers",
+        copy_text="Back in stock.",
+        starts="2026-09-01",
+        ends="2026-09-14",
+    )
+    created = await merchant.stage_campaign(operator_session, draft)
+    new_id = created.items[0].target
+    assert new_id not in {c.campaign_id for c in campaigns}
+    assert [(item.field, item.before, item.after) for item in created.items] == [
+        ("status", None, "draft"),
+        ("name", None, "Spring"),
+        ("budget", None, 120.0),
+        ("audience", None, "lapsed buyers"),
+        ("copy_text", None, "Back in stock."),
+        ("starts", None, "2026-09-01"),
+        ("ends", None, "2026-09-14"),
     ]
+    queued = await merchant.stage_campaign(operator_session, CampaignDraft(name="Q", budget=1.0))
+    assert queued.items[0].target not in {new_id, *(c.campaign_id for c in campaigns)}
+    await merchant.apply_change(operator_session, created.change_id)
+    (campaign,) = await merchant.get_campaign_performance(operator_session, new_id)
+    assert (campaign.name, campaign.status, campaign.budget, campaign.currency) == (
+        "Spring",
+        "draft",
+        120.0,
+        created.currency,
+    )
+    assert (campaign.starts, campaign.ends, campaign.spend) == ("2026-09-01", "2026-09-14", None)
+    # On an existing campaign a copy edit and a budget change stage beside the current
+    # values; applied, each lands on the record.
+    copy = CampaignDraft(campaign_id=existing.campaign_id, name=existing.name, copy_text="New.")
+    copy_change = await merchant.stage_campaign(operator_session, copy)
+    assert [(i.target, i.field, i.after) for i in copy_change.items] == [
+        (existing.campaign_id, "copy_text", "New.")
+    ]
+    await merchant.apply_change(operator_session, copy_change.change_id)
+    assert await merchant.get_campaign_performance(operator_session, existing.campaign_id) == [
+        existing.model_copy(update={"copy_text": "New."})
+    ]
+    lift = CampaignDraft(
+        campaign_id=existing.campaign_id, name=existing.name, budget=existing.budget + 20
+    )
+    earlier = await merchant.stage_campaign(operator_session, lift)
+    raise_budget = lift.model_copy(update={"budget": existing.budget + 50})
+    budget_change = await merchant.stage_campaign(operator_session, raise_budget)
+    assert [(i.field, i.before, i.after) for i in budget_change.items] == [
+        ("budget", existing.budget, existing.budget + 50)
+    ]
+    await merchant.apply_change(operator_session, budget_change.change_id)
+    (updated,) = await merchant.get_campaign_performance(operator_session, existing.campaign_id)
+    assert updated == existing.model_copy(
+        update={"copy_text": "New.", "budget": existing.budget + 50}
+    )
+    # A budget staged against the figure before that move is refused at apply, and the
+    # record keeps the applied budget.
+    with pytest.raises(GuardrailViolation) as refused:
+        await merchant.apply_change(operator_session, earlier.change_id)
+    assert refused.value.violations == [
+        f"{existing.campaign_id}: staged against {existing.budget:.0f} but the live budget is "
+        f"{updated.budget:.0f} — re-stage from the current budget"
+    ]
+    assert earlier in await merchant.get_pending_changes(operator_session)
+    (unmoved,) = await merchant.get_campaign_performance(operator_session, existing.campaign_id)
+    assert unmoved == updated
+    # A draft that repeats the campaign as it stands, or a new one without a budget,
+    # stages nothing.
+    with pytest.raises(ChangeNotApplicable, match="nothing to stage"):
+        await merchant.stage_campaign(
+            operator_session, raise_budget.model_copy(update={"budget": updated.budget})
+        )
+    with pytest.raises(ChangeNotApplicable, match="needs a budget"):
+        await merchant.stage_campaign(operator_session, CampaignDraft(name="Unfunded"))
 
 
 async def test_two_staged_restocks_both_count_when_applied(
@@ -675,3 +859,128 @@ async def test_two_staged_restocks_both_count_when_applied(
     await merchant.apply_change(operator_session, first.change_id)
     await merchant.apply_change(operator_session, second.change_id)
     assert (await merchant.get_listing(operator_session, restockable_listing)).stock == before + 6
+
+
+async def test_a_campaign_edit_keeps_fields_sent_blank_and_its_window_in_order(
+    merchant, operator_session
+):
+    existing = next(
+        c
+        for c in await merchant.get_campaign_performance(operator_session)
+        if c.objective and c.starts and c.ends
+    )
+    named = {"campaign_id": existing.campaign_id, "name": existing.name}
+    trimmed = await merchant.stage_campaign(
+        operator_session,
+        CampaignDraft(**named, budget=1.0, objective="", audience=" ", ends=""),
+    )
+    assert [item.field for item in trimmed.items] == ["budget"]
+    for window in ({"ends": "2001-01-01"}, {"starts": "2999-01-01"}):
+        with pytest.raises(ChangeNotApplicable, match="before it starts"):
+            await merchant.stage_campaign(operator_session, CampaignDraft(**named, **window))
+    moved = await merchant.stage_campaign(
+        operator_session, CampaignDraft(**named, starts="2999-01-01", ends="2999-01-31")
+    )
+    assert [item.field for item in moved.items] == ["starts", "ends"]
+
+
+async def test_two_campaign_date_edits_that_cross_do_not_both_apply(merchant, operator_session):
+    existing = next(
+        c for c in await merchant.get_campaign_performance(operator_session) if c.starts and c.ends
+    )
+    named = {"campaign_id": existing.campaign_id, "name": existing.name}
+    later = await merchant.stage_campaign(
+        operator_session, CampaignDraft(**named, starts=existing.ends)
+    )
+    earlier = await merchant.stage_campaign(
+        operator_session, CampaignDraft(**named, ends=existing.starts)
+    )
+    await merchant.apply_change(operator_session, later.change_id)
+    with pytest.raises(GuardrailViolation, match="before it starts"):
+        await merchant.apply_change(operator_session, earlier.change_id)
+    assert merchant.ledger.get(earlier.change_id).status is ChangeStatus.STAGED
+
+
+@pytest.mark.parametrize("price", [1e30, float("inf")])
+async def test_an_absurd_price_is_refused_by_the_range_check(merchant, operator_session, price):
+    listing = plain_listing(merchant)
+    with pytest.raises(ChangeNotApplicable, match="above the ceiling"):
+        await merchant.stage_price_update(
+            operator_session, [PriceUpdateItem(listing_id=listing.listing_id, new_price=price)]
+        )
+
+
+async def test_a_price_change_is_refused_at_apply_once_the_live_price_has_moved(
+    merchant, operator_session
+):
+    listing = plain_listing(merchant)
+    lower, higher = round(listing.price * 0.95, 2), round(listing.price * 1.05, 2)
+
+    async def stage(price: float):
+        return await merchant.stage_price_update(
+            operator_session, [PriceUpdateItem(listing_id=listing.listing_id, new_price=price)]
+        )
+
+    first = await stage(lower)
+    promotion = await merchant.stage_promotion(
+        operator_session,
+        PromotionDraft(
+            name="Contract",
+            listing_ids=[listing.listing_id],
+            discount_pct=5,
+            starts="2026-09-01",
+            ends="2026-09-07",
+        ),
+    )
+    second = await stage(higher)
+    await merchant.apply_change(operator_session, second.change_id)
+    refusal = (
+        f"{listing.listing_id}: staged against {listing.price:.2f} but the live price is "
+        f"{higher:.2f} — re-stage from the current price"
+    )
+    for earlier in (first, promotion):
+        with pytest.raises(GuardrailViolation) as refused:
+            await merchant.apply_change(operator_session, earlier.change_id)
+        assert refused.value.violations == [refusal]
+        assert earlier in await merchant.get_pending_changes(operator_session)
+    assert (await merchant.get_listing(operator_session, listing.listing_id)).price == higher
+    # Re-staged from the moved price, the same move applies.
+    restaged = await merchant.apply_change(operator_session, (await stage(lower)).change_id)
+    assert restaged.status is ChangeStatus.APPLIED
+    assert (await merchant.get_listing(operator_session, listing.listing_id)).price == lower
+
+
+async def test_a_listing_update_cannot_move_status(merchant, operator_session):
+    listing = plain_listing(merchant)
+    with pytest.raises(GuardrailViolation, match="'status' cannot be changed through a listing"):
+        await merchant.stage_listing_update(
+            operator_session, listing.listing_id, {"status": "paused"}
+        )
+    assert await merchant.get_pending_changes(operator_session) == []
+
+
+async def test_a_content_edit_is_refused_at_apply_once_the_field_has_moved(
+    merchant, operator_session
+):
+    listing = plain_listing(merchant)
+    field = "short_description"
+
+    async def stage(text: str):
+        return await merchant.stage_listing_update(
+            operator_session, listing.listing_id, {field: text}
+        )
+
+    first, second = await stage("First take."), await stage("Second take.")
+    assert first.items[0].before == second.items[0].before == listing.short_description
+    await merchant.apply_change(operator_session, second.change_id)
+    with pytest.raises(GuardrailViolation) as refused:
+        await merchant.apply_change(operator_session, first.change_id)
+    assert refused.value.violations == [
+        f"{listing.listing_id}: the live {field} has changed since this was staged — "
+        f"re-stage from the current {field}"
+    ]
+    assert getattr(await merchant.get_listing(operator_session, listing.listing_id), field) == (
+        "Second take."
+    )
+    restaged = await merchant.apply_change(operator_session, (await stage("First take.")).change_id)
+    assert restaged.status is ChangeStatus.APPLIED

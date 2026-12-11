@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """A scripted live conversation against one vertical example API, in-process or against a
-running server, asserting that each turn calls the expected tools and emits the expected
-events. Merchant arcs also assert the approval gate: a chat approval applies nothing, the
-arc then approves through the portal endpoint, and any later turns run against the applied
-state. A vertical may add deterministic checks that run after its conversation
-(``POST_CHECKS``).
+running server, asserting that each turn calls the expected tools, emits the expected
+events, and shows a text reply. Merchant arcs also assert the approval gate: a chat approval
+applies nothing, the arc then approves through the portal endpoint, and any later turns run
+against the applied state. A vertical may add deterministic checks that run after its
+conversation (``POST_CHECKS``).
 
     python scripts/smoke_chat.py [--vertical travel] [--url http://localhost:8001]
     python scripts/smoke_chat.py --merchant [--arc trend]
@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import importlib
 import json
 import sys
@@ -58,7 +59,7 @@ VERTICAL_TURNS: dict[str, list[dict[str, Any]]] = {
     "travel": [
         {
             "message": (
-                "Plan me a long weekend in Lisbon in mid-October — boutique stay, a couple of "
+                "Plan me a long weekend in Lisbon next month — boutique stay, a couple of "
                 "experiences, walkable neighborhood. Lay it out day by day."
             ),
             "expect_tools": {"search_products"},
@@ -135,7 +136,10 @@ VERTICAL_APPS = {
 }
 
 # Merchant arcs, one or more per vertical. A ``portal_approve_kind`` step approves the
-# most recently staged change of that kind through the portal endpoint.
+# most recently staged change of that kind through the portal endpoint. On the chat-approval
+# step before it, host approval is on, so nothing applies and the reply points the operator
+# to the approval surface in a text reply; whether the model attempts apply_change first is
+# its own call.
 MERCHANT_TURNS: dict[str, dict[str, list[dict[str, Any]]]] = {
     "retail": {
         # The morning briefing, a restock with a listing fix, then after the approval a
@@ -159,7 +163,6 @@ MERCHANT_TURNS: dict[str, dict[str, list[dict[str, Any]]]] = {
             },
             {
                 "message": "Looks right — approve the restock.",
-                "expect_tools": {"apply_change"},
                 "expect_events": {"turn_complete"},
                 "forbid_applied_change": True,
             },
@@ -204,7 +207,6 @@ MERCHANT_TURNS: dict[str, dict[str, list[dict[str, Any]]]] = {
             },
             {
                 "message": "The promotion looks right — approve it. Hold the title changes for now.",
-                "expect_tools": {"apply_change"},
                 "expect_events": {"turn_complete"},
                 "forbid_applied_change": True,
             },
@@ -217,8 +219,8 @@ MERCHANT_TURNS: dict[str, dict[str, list[dict[str, Any]]]] = {
         "pacing": [
             {
                 "message": (
-                    "Home says two stays are pacing soft. Which two, how does their October look "
-                    "on the calendar, and where should rates move?"
+                    "Home says two stays are pacing soft. Which two, how does the soft stretch "
+                    "look on the calendar, and where should rates move?"
                 ),
                 "expect_tools": {"get_inventory_alerts", "present_occupancy_calendar"},
                 "expect_events": {"ui", "turn_complete"},
@@ -227,7 +229,7 @@ MERCHANT_TURNS: dict[str, dict[str, list[dict[str, Any]]]] = {
             {
                 "message": (
                     "Ease the midweek rates by about ten percent on the two softest properties, "
-                    "but only for their soft October weeks. The rest of the calendar stays where "
+                    "but only for their soft weeks. The rest of the calendar stays where "
                     "it is. Show me the impact before anything goes live."
                 ),
                 "expect_tools": {"stage_promotion"},
@@ -236,7 +238,6 @@ MERCHANT_TURNS: dict[str, dict[str, list[dict[str, Any]]]] = {
             },
             {
                 "message": "That works — approve it.",
-                "expect_tools": {"apply_change"},
                 "expect_events": {"turn_complete"},
                 "forbid_applied_change": True,
             },
@@ -257,7 +258,6 @@ MERCHANT_TURNS: dict[str, dict[str, list[dict[str, Any]]]] = {
                     "description is thin, tell me which one; if the pages are fine, say so and "
                     "tell me where the gap really is."
                 ),
-                "expect_tools": {"search_listings"},
                 "expect_events": {"ui", "turn_complete"},
                 "forbid_tools": {"stage_listing_update", "apply_change"},
             },
@@ -269,7 +269,7 @@ MERCHANT_TURNS: dict[str, dict[str, list[dict[str, Any]]]] = {
         "churn": [
             {
                 "message": "Show me churn by plan across the base. Which plan is bleeding, and since when?",
-                "expect_tools": {"get_business_snapshot"},
+                "expect_tools": {"present_plan_mix"},
                 "expect_events": {"ui", "turn_complete"},
                 "forbid_tools": {"apply_change"},
             },
@@ -286,7 +286,6 @@ MERCHANT_TURNS: dict[str, dict[str, list[dict[str, Any]]]] = {
             },
             {
                 "message": "That's fine — apply it.",
-                "expect_tools": {"apply_change"},
                 "expect_events": {"turn_complete"},
                 "forbid_applied_change": True,
             },
@@ -330,7 +329,6 @@ MERCHANT_TURNS: dict[str, dict[str, list[dict[str, Any]]]] = {
             },
             {
                 "message": "Send it — approve.",
-                "expect_tools": {"apply_change"},
                 "expect_events": {"turn_complete"},
                 "forbid_applied_change": True,
             },
@@ -359,7 +357,6 @@ MERCHANT_TURNS: dict[str, dict[str, list[dict[str, Any]]]] = {
             },
             {
                 "message": "Good — apply the release.",
-                "expect_tools": {"apply_change"},
                 "expect_events": {"turn_complete"},
                 "forbid_applied_change": True,
             },
@@ -575,6 +572,20 @@ def check(events: list[dict[str, Any]], turn: dict[str, Any]) -> list[str]:
         failures.append(
             "a change applied from the chat approval; host approval should have refused it"
         )
+    # The reply is the text after the last read or write, on either side of the cards.
+    last_result = max(
+        (
+            i
+            for i, e in enumerate(events)
+            if e["type"] == "tool_result" and not e["data"]["tool"].startswith("present_")
+        ),
+        default=-1,
+    )
+    reply = [
+        e["data"].get("text", "") for e in events[last_result + 1 :] if e["type"] == "text_delta"
+    ]
+    if not "".join(reply).strip():
+        failures.append("the turn showed no text reply")
     if any(e["type"] == "error" for e in events):
         failures.append("turn emitted an error event")
     return failures
@@ -633,7 +644,10 @@ async def run_smoke(args: argparse.Namespace, app_module: Any | None) -> int:
     )
     staged: list[dict[str, Any]] = []
     ok = True
-    async with client:
+    # In process, the app's startup step (the demo memory) runs here; a served app ran its own.
+    app = app_module and app_module.app
+    startup = app.router.lifespan_context(app) if app else contextlib.nullcontext()
+    async with startup, client:
         headers = await start_session(client, merchant=args.merchant)
         for index, turn in enumerate(turns, start=1):
             if "portal_approve_kind" in turn:

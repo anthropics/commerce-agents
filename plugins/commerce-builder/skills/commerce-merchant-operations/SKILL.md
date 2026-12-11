@@ -1,6 +1,6 @@
 ---
 name: commerce-merchant-operations
-description: The reference merchant agent, covering its flows, staged changes and host approval, metrics grounding, the analysis delegate, store memory, components, and marketplace rules. Load when building or reviewing an agent for the operators of a store, property, subscriber base, or venue.
+description: The reference merchant agent, covering its flows, staged changes and host approval, metrics from tool results, the analysis delegate, store memory, components, and marketplace rules. Load when building or reviewing an agent for the operators of a store, property, subscriber base, or venue.
 ---
 
 # Merchant agent
@@ -46,14 +46,10 @@ executor are its own, and every tool result comes back inside `MERCHANT_FENCE` (
    relays it; the tool stays registered. Applied and discarded changes stay queryable as the audit trail, each stamped
    with the operator from `MerchantSessionContext.operator`, which a production host derives from its authentication.
 
-## Grounding and follow-through
+## Metrics from tool results
 
-- A performance question forces `get_business_snapshot`, and a change request carrying an apply phrase with nothing
-  staged this session forces `get_pending_changes` (`GROUNDING_RULES` in `merchant_agent/grounding.py`; lexicons and
-  flags in `merchant_agent/config.py`, appended to and never replaced).
-- A turn that matched `change_requested` and ended on bare text, with no `stage_*` attempt and no `present_suggestions`
-  close, gets `STAGING_FOLLOWTHROUGH_REMINDER` once, as a user message (`merchant_agent/gates.py`; applied in
-  `merchant_agent_runtime/orchestrator.py` and `merchant_agent_sdk/agent.py`); the reminder text is excluded from memory extraction.
+- A figure in the text comes from a tool result in this conversation; that is a prompt rule, and eval cases grade it
+  (commerce-evals).
 - `present_metrics` joins each pick from the snapshot, a queried series, a campaign, or a recorded analysis and drops the
   rest with a note (`resolve_metrics` in `merchant_agent/enrichment.py`), so a card never carries a model-authored figure.
 

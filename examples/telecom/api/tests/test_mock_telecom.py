@@ -3,6 +3,8 @@
 
 from datetime import date, timedelta
 
+import pytest
+
 from shopping_agent import SearchFilters, ShoppingSessionContext
 from telecom.api.mock_telecom import _add_months
 
@@ -41,6 +43,31 @@ async def test_soft_filters_relax_when_they_zero_out(backend, session):
     filters = SearchFilters(attributes={"color": "chartreuse"})
     results = await backend.search_products(session, "unlimited plan", filters)
     assert results
+
+
+async def test_a_device_family_is_found_and_filtered_by_its_option_values(backend, session):
+    family = backend.products["AM-DEV-203"]
+    assert (
+        set(family.options) == {"storage", "color"}
+        and "AM-DEV-203-512-GRAPHITE" in backend.variants
+    )
+    hits = await backend.search_products(session, "graphite phone")
+    assert hits[0].product_id == "AM-DEV-203" and all(hit.variant_of is None for hit in hits)
+    for attributes in ({"color": "glacier"}, {"colour": "glacier"}):
+        filtered = await backend.search_products(
+            session, "new phone", SearchFilters(attributes=attributes)
+        )
+        assert [p.product_id for p in filtered] == ["AM-DEV-203"], attributes
+    # An attribute the family carries is read against its own value, whatever the options spell.
+    for attributes in ({"battery_hours": "12"}, {"trade_in_tier": "C"}, {"ram_gb": "25"}):
+        assert not backend._soft_filter(family, SearchFilters(attributes=attributes)), attributes
+
+
+@pytest.mark.parametrize("key", ["storage", "storage_gb", "capacity"])
+@pytest.mark.parametrize("value", ["256 GB", "256GB", "256"])
+async def test_a_storage_filter_keeps_every_phone_sold_in_that_size(backend, session, key, value):
+    found = await backend.search_products(session, "phone", SearchFilters(attributes={key: value}))
+    assert {p.product_id for p in found} == {"AM-DEV-202", "AM-DEV-203", "AM-DEV-207"}
 
 
 async def test_price_sort(backend, session):

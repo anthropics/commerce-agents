@@ -12,7 +12,7 @@ const COPY = {
   intro: "Ask about bookings, occupancy, rates, or campaigns.",
   starters: [
     "What needs my attention this morning?",
-    "How are the Lisbon stays pacing for October?",
+    "How are the Lisbon stays pacing?",
     "Which properties are running behind on bookings?",
     "Where should nightly rates move over the next month?",
   ],

@@ -55,24 +55,6 @@ def test_save_moves_the_version_when_state_or_transcript_changed_and_appends_the
     assert len(store.require(record.session_id).messages) == 2  # until saved
 
 
-def test_a_turn_that_rewrote_earlier_messages_replaces_the_transcript():
-    store = SessionStore(ShoppingSessionState)
-    record = store.start("demo-user")
-    record.messages += [
-        {"role": "user", "content": "x" * 50},
-        {"role": "assistant", "content": "y"},
-    ]
-    store.save(record)
-    record.messages[0]["content"] = "[cleared]"
-    record.messages.append({"role": "user", "content": "next"})
-    store.save(record)
-    assert store.require(record.session_id).messages[0]["content"] == "x" * 50  # appended only
-    record.stored_messages = 0
-    store.save(record)
-    contents = [m["content"] for m in store.require(record.session_id).messages]
-    assert contents == ["[cleared]", "y", "next"]
-
-
 def test_the_second_writer_of_one_version_is_refused_and_writes_nothing():
     store = SessionStore(MerchantSessionState)
     started = store.start("acme")
@@ -140,3 +122,21 @@ def test_dependency_loads_writes_back_before_responding_and_reports_a_lost_race(
     ]
     assert client.post("/racing-note", headers=headers).status_code == 409
     assert store.require(headers[SESSION_HEADER]).pending_app_events == ["tapped", "first"]
+
+
+def test_a_turn_that_rewrote_earlier_messages_replaces_the_transcript():
+    store = SessionStore(ShoppingSessionState)
+    record = store.start("demo-user")
+    record.messages += [
+        {"role": "user", "content": "x" * 50},
+        {"role": "assistant", "content": "y"},
+    ]
+    store.save(record)
+    record.messages[0]["content"] = "[cleared]"
+    record.messages.append({"role": "user", "content": "next"})
+    store.save(record)
+    assert store.require(record.session_id).messages[0]["content"] == "x" * 50  # appended only
+    record.stored_messages = 0
+    store.save(record)
+    contents = [m["content"] for m in store.require(record.session_id).messages]
+    assert contents == ["[cleared]", "y", "next"]

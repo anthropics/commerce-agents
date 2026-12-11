@@ -106,7 +106,7 @@ class MerchantToolset(BaseToolset):
         self.state.approved_change_ids.discard(change_id)
 
 
-def load_mock_backend() -> MerchantBackend:
+def load_mock_backend(config: MerchantAgentConfig | None = None) -> MerchantBackend:
     """The retail example's mock merchant over its mock storefront; ``examples/`` is not
     a package, so it goes on ``sys.path`` first. Replace it with your own backend."""
     examples_dir = REPO_ROOT / "examples"
@@ -115,7 +115,7 @@ def load_mock_backend() -> MerchantBackend:
     from retail.api.mock_merchant import MockRetailMerchant
     from retail.api.mock_retail import MockRetail
 
-    return MockRetailMerchant(MockRetail())
+    return MockRetailMerchant(MockRetail(), config)
 
 
 def build_merchant_sdk_tools(toolset: MerchantToolset) -> list[SdkMcpTool[Any]]:

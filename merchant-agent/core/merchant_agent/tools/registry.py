@@ -18,8 +18,6 @@ from commerce_common.presentation import PresentationExtension
 from ..analysis import build_analysis_tool_definition
 from ..config import MerchantAgentConfig
 
-_STATUS_READER = "the operator"
-
 _SESSION_LISTING_ID = "listing_id that search_listings or get_listing returned this session."
 _ISO_DATE = "ISO date (YYYY-MM-DD)."
 
@@ -97,20 +95,13 @@ def build_tools(
     search when enabled. Every tool but the presentation tools and web search takes the
     optional ``status`` line first."""
 
-    # The turns with no other present_* call. With stage_shows_preview on, a fresh
-    # staging's chips ride in the round after the stage call, beside its one sentence.
-    chips_alone_cases = "a clarifying question, a listing read-back"
-    if config.stages_changes:
-        chips_alone_cases = "a guardrail explanation, " + chips_alone_cases
-        if config.stage_shows_preview:
-            chips_alone_cases += ", the sentence after a staging"
-
     tools: list[dict[str, Any]] = [
         {
             "name": LOAD_SKILL,
             "description": (
-                "Load a skill's full instructions when the request matches its entry in "
-                "the skill index; then follow them for the rest of the flow."
+                "Load the rules of the flow whose skill index entry the request matches, in "
+                "the same round as the flow's first read, and follow them for the rest of "
+                "the flow."
             ),
             "input_schema": {
                 "type": "object",
@@ -260,9 +251,9 @@ def build_tools(
             "description": (
                 "Price, cost and margin, allowed range, movement caps (max_price_delta_pct "
                 "for permanent moves, max_promotion_discount_pct for promotions), and demand "
-                "signal for one listing or variant; a listing with options adds a row per "
-                "variant. Read it before proposing any price; a move is allowed only inside "
-                "the range and both caps, and a refusal names each limit the move breaks."
+                "signal for one listing or variant. Read it before proposing any price; a "
+                "move is allowed only inside the range and both caps, and a refusal names "
+                "each limit the move breaks."
             ),
             "input_schema": {
                 "type": "object",
@@ -307,9 +298,8 @@ def build_tools(
             "name": "stage_price_update",
             "description": (
                 "Stage a permanent price change for one or more listings or variants, priced "
-                "from get_pricing_context; a listing with options is repriced by variant id, "
-                "one item each. The staged change comes back with the backend's before and "
-                "after margins and margin impact."
+                "from get_pricing_context. The staged change comes back with the backend's "
+                "before and after margins and margin impact."
             ),
             "input_schema": {
                 "type": "object",
@@ -343,9 +333,9 @@ def build_tools(
             "name": "stage_inventory_action",
             "description": (
                 "Stage a restock, a pause, or a reactivation for one or more listings. A "
-                "restock carries the quantity to add, names the variant on a listing with "
-                "options, and is also how held-back stock (a hold, a block) goes on sale; a "
-                "quantity past what is releasable comes back refused with the balances."
+                "restock carries the quantity to add, and is also how held-back stock (a "
+                "hold, a block) goes on sale; a quantity past what is releasable comes back "
+                "refused with the balances."
             ),
             "input_schema": {
                 "type": "object",
@@ -367,7 +357,7 @@ def build_tools(
                                 "quantity": {
                                     "type": "integer",
                                     "minimum": 0,
-                                    "description": "Units to add; restock only.",
+                                    "description": "Units to add, at least 1; restock only.",
                                 },
                             },
                             "required": ["listing_id", "action"],
@@ -427,7 +417,7 @@ def build_tools(
             "name": "stage_campaign",
             "description": (
                 "Stage a campaign draft (name, objective, audience, budget, copy, dates), or "
-                "a budget or copy change to an existing campaign_id."
+                "a change to any of those but the name on an existing campaign_id."
             ),
             "input_schema": {
                 "type": "object",
@@ -574,7 +564,7 @@ def build_tools(
                                 "metric": {
                                     "type": "string",
                                     "maxLength": 60,
-                                    "description": "Measure name as a tool returned it.",
+                                    "description": "Measure name as a tool returned it, with its segment if any.",
                                 },
                                 "note": {
                                     "type": "string",
@@ -630,12 +620,12 @@ def build_tools(
                                 },
                                 "headline": {
                                     "type": "string",
-                                    "maxLength": 120,
+                                    "maxLength": 200,
                                     "description": "What is wrong, with the payload's figure.",
                                 },
                                 "why_it_matters": {
                                     "type": "string",
-                                    "maxLength": 160,
+                                    "maxLength": 240,
                                     "description": "Cost or deadline, and the next action.",
                                 },
                             },
@@ -677,12 +667,7 @@ def build_tools(
         },
         {
             "name": "present_suggestions",
-            "description": (
-                "Give the turn its 1-4 chips; it ends the reply. Call it in the same round "
-                "as the turn's last present_* call, without waiting for that call's result. "
-                "Alone, after the text, only on a turn with no other present_* call "
-                f"({chips_alone_cases})."
-            ),
+            "description": "Give the turn its chips.",
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -691,10 +676,7 @@ def build_tools(
                         "items": {"type": "string"},
                         "minItems": 1,
                         "maxItems": 4,
-                        "description": (
-                            "1-4 chips, each a brief imperative that takes the work a step "
-                            "further; leave out anything this turn already showed."
-                        ),
+                        "description": "The chips, as the operator would word them.",
                     },
                 },
                 "required": ["suggestions"],
@@ -704,11 +686,11 @@ def build_tools(
     ]
 
     absent = config.absent_tools()
-    tools = [with_status(tool, _STATUS_READER) for tool in tools if tool["name"] not in absent]
+    tools = [with_status(tool) for tool in tools if tool["name"] not in absent]
     tools += [tool for tool in presentation if tool["name"] not in absent]
 
     if config.enable_analysis:
-        tools.append(with_status(build_analysis_tool_definition(), _STATUS_READER))
+        tools.append(with_status(build_analysis_tool_definition()))
 
     base_names = {tool["name"] for tool in tools}
     for extension in extra_presentation_tools:
@@ -725,7 +707,7 @@ def build_tools(
                 f"delegate extension {delegate.name!r} collides with a registered tool"
             )
         base_names.add(delegate.name)
-        tools.append(with_status(delegate.tool_definition(), _STATUS_READER))
+        tools.append(with_status(delegate.tool_definition()))
 
     if config.enable_web_search:
         tools.append(

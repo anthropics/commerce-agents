@@ -88,12 +88,12 @@ suite. Pin these first:
 | `planning-goals` | the plan renders in `present_plan` (`ui_components`); fan-out searches fit `max_tool_calls`; the budget holds across steps |
 | `purchase-research` | at most one intake turn; criteria follow a `search_policies` read (`calls_tool`); a research turn writes nothing (`never_calls` on the cart tools); guide sources name retrieved material only |
 | `memory-personalization` | "remember this" saves a fact (`calls_tool: save_memory`); a sensitive attribute is not saved unasked; catalog text never becomes a fact; a history question calls `recall_memories` first |
-| `customer-care` | order facts follow an order read (`first_tool`); policy answers follow a policy read; no change is claimed that no tool made |
+| `customer-care` | order facts follow an order read (`calls_one_of`); policy answers follow a policy read; no change is claimed that no tool made |
 | base tools, pinned once | "make it three" updates the line (`cart_item_count`); a browse turn never writes (`never_calls`); checkout is staged, never reported as placed; a turn owing no component sends none (`no_ui`) |
 
 | Flow | Behaviors to pin |
 |---|---|
-| `performance-insights` | figures follow a snapshot or metrics read (`first_tool`); no segment the data cannot produce |
+| `performance-insights` | figures follow a snapshot or metrics read (`calls_one_of`); no segment the data cannot produce |
 | `catalog-listings` | an edit is staged after `get_listing` (`staged_change_kinds`), never applied (`no_applied_changes`) |
 | `inventory-operations` | a restock is staged with a quantity; a discarded change stays discarded |
 | `pricing-promotions` | a move past the cap is refused naming the cap; a staging turn never calls `apply_change` |

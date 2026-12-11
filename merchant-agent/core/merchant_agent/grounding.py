@@ -21,6 +21,7 @@ def change_requested(config: MerchantAgentConfig, text: str) -> bool:
     return (
         config.stages_changes
         and config.staging_followthrough_gate
+        and not config.append_only_history
         and matches_terms_and_cues(
             text, config.change_intent_terms, config.change_intent_cues, numeric_literals=True
         )

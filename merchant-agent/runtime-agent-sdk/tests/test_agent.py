@@ -1,7 +1,7 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
 
-"""The SDK path's own surface: registration, the toolset, the prefetch texts, and run_turn."""
+"""The SDK path's own surface: registration, the toolset, and run_turn."""
 
 from __future__ import annotations
 
@@ -118,12 +118,15 @@ def test_user_text_goes_to_the_model_as_written():
     assert options.env["CLAUDE_CODE_DISABLE_FILE_MENTIONS"] == "1"
 
 
-def test_default_surface_has_no_subagents_and_closes_on_the_chips_round():
+def test_default_surface_has_no_subagents_and_no_closing_hook():
     options, _ = make_options()
     assert options.agents is None
     assert options.tools == ["Skill"]
     assert ANALYSIS_AGENT_ADAPTER not in options.system_prompt
-    assert list(options.hooks) == [CLOSE_HOOK_EVENT]
+    assert options.hooks is None
+    config = default_config().model_copy(update={"model": "claude-opus-5"})
+    closing, _ = make_options(config=config)
+    assert list(closing.hooks) == [CLOSE_HOOK_EVENT]
 
 
 def test_analysis_maps_onto_a_read_only_subagent():
@@ -208,90 +211,32 @@ async def test_host_approval_goes_through_the_toolsets_approval_api(handlers, to
     assert toolset.pending_host_approvals() == []
 
 
-# -- ground_message: the two rules' prefetch texts ---------------------------------------
-
-
-async def test_a_performance_question_is_grounded_with_the_fenced_snapshot(toolset):
-    text = "How did sales do this week?"
-    grounded = await ground_message(text, toolset)
-    assert grounded.startswith(text) and MERCHANT_FENCE.open in grounded and '"sales"' in grounded
-    assert toolset.state.latest_snapshot is not None
-
-
-async def test_an_apply_request_is_grounded_with_the_queue(toolset):
-    text = "There's a price change we settled on yesterday — go ahead and put it through."
-    grounded = await ground_message(text, toolset)
-    assert grounded.startswith(text) and "Pending approval queue for this turn" in grounded
-
-
 # -- run_turn --------------------------------------------------------------------------
 
 
-async def test_change_turn_without_staging_sends_the_reminder_once(toolset):
-    client = ScriptedClient(
-        [
-            [_assistant(TextBlock("Want me to set that up?")), _result(0.01)],
-            [_assistant(TextBlock("Here is the follow-through.")), _result(0.02)],
-        ]
-    )
-    result = await run_turn(client, CHANGE_TEXT, toolset=toolset)
-    assert client.queries == [CHANGE_TEXT, STAGING_FOLLOWTHROUGH_REMINDER]
-    assert "Want me to set that up?" in result.text
-    assert "Here is the follow-through." in result.text
-    assert result.cost_usd == pytest.approx(0.03)
+async def test_run_turn_sends_the_message_once_and_collects_the_reply(handlers, toolset):
+    await handlers["search_listings"].handler({"query": "headphones"})
+    items = {"items": [{"listing_id": HEADPHONES_ID, "new_price": 239.0}]}
 
-
-async def test_reminder_suppressed_when_a_stage_tool_ran(toolset):
-    client = ScriptedClient(
-        [
-            [
-                _assistant(
-                    ToolUseBlock(
-                        id="t1",
-                        name=mcp_tool_name("stage_price_update"),
-                        input={"items": [{"listing_id": HEADPHONES_ID, "new_price": 239.0}]},
-                    ),
-                    TextBlock("Staged — review the preview to apply it."),
-                ),
-                _result(),
-            ]
-        ]
-    )
-    result = await run_turn(client, CHANGE_TEXT, toolset=toolset)
-    assert client.queries == [CHANGE_TEXT]
-    assert result.tool_calls == [mcp_tool_name("stage_price_update")]
-
-
-async def test_a_change_turn_is_reminded_before_the_hook_may_close_it_on_its_chips(
-    handlers, toolset
-):
-    (matcher,) = close_on_presentation_hook(toolset, enabled=True)[CLOSE_HOOK_EVENT]
-    (hook,) = matcher.hooks
-
-    class ChipsClient(ScriptedClient):
-        """The round the CLI would run on each pass: text, present_suggestions, the hook."""
-
-        verdicts: list[dict] = []
+    class StagingClient(ScriptedClient):
+        """The round the CLI would run: the model stages through the toolset's handler,
+        which renders the change's preview card."""
 
         async def query(self, text: str) -> None:
             await ScriptedClient.query(self, text)
-            await handlers["present_suggestions"].handler(
-                {"suggestions": ["Stage $239 on the headphones"]}
-            )
-            self.verdicts.append(await hook({"tool_calls": [{}]}, None, None))
+            await handlers["stage_price_update"].handler(items)
 
-    client = ChipsClient(
-        [
-            [_assistant(TextBlock("The floor is $210; $239 clears it.")), _result()],
-            [_assistant(TextBlock("Say the word and I stage $239.")), _result()],
-        ]
+    staged = ToolUseBlock(id="t1", name=mcp_tool_name("stage_price_update"), input=items)
+    client = StagingClient(
+        [[_assistant(staged, TextBlock("Staged — review the preview to apply it.")), _result()]]
     )
     result = await run_turn(client, CHANGE_TEXT, toolset=toolset)
-    # Unstaged, the first chips round stays open and the reminder follows; the reminded
-    # pass closes on its chips.
-    assert client.queries == [CHANGE_TEXT, STAGING_FOLLOWTHROUGH_REMINDER]
-    assert [verdict.get("continue_") for verdict in client.verdicts] == [None, False]
-    assert [event["component"] for event in result.ui] == ["suggestions"]
+    assert client.queries == [CHANGE_TEXT]
+    assert result.text == "Staged — review the preview to apply it."
+    assert result.tool_calls == [mcp_tool_name("stage_price_update")]
+    assert [event["component"] for event in result.ui] == ["change_preview"]
+    assert result.cost_usd == pytest.approx(0.01) and not result.is_error
+    assert toolset.drain_ui_events() == []
 
 
 async def test_the_closing_hook_judges_the_round_the_way_the_messages_api_loop_does(
@@ -331,20 +276,109 @@ def test_the_ui_drain_keeps_only_the_last_set_of_chips(toolset):
     assert toolset.drain_ui_events() == []
 
 
-async def test_reminder_suppressed_with_the_gate_off(toolset):
-    toolset.config.staging_followthrough_gate = False
+# -- the models before the 5.5 generation: grounding and the staging reminder ------------
+
+
+@pytest.fixture
+def earlier(toolset):
+    toolset.config.model = "claude-opus-5"
+    return toolset
+
+
+async def test_a_performance_question_is_grounded_with_the_fenced_snapshot(earlier):
+    text = "How did sales do this week?"
+    grounded = await ground_message(text, earlier)
+    assert grounded.startswith(text) and MERCHANT_FENCE.open in grounded and '"sales"' in grounded
+    assert earlier.state.latest_snapshot is not None
+
+
+async def test_an_apply_request_is_grounded_with_the_queue(earlier):
+    text = "There's a price change we settled on yesterday — go ahead and put it through."
+    grounded = await ground_message(text, earlier)
+    assert grounded.startswith(text) and "Pending approval queue for this turn" in grounded
+
+
+async def test_change_turn_without_staging_sends_the_reminder_once(earlier):
+    client = ScriptedClient(
+        [
+            [_assistant(TextBlock("Want me to set that up?")), _result(0.01)],
+            [_assistant(TextBlock("Here is the follow-through.")), _result(0.02)],
+        ]
+    )
+    result = await run_turn(client, CHANGE_TEXT, toolset=earlier)
+    assert client.queries == [CHANGE_TEXT, STAGING_FOLLOWTHROUGH_REMINDER]
+    assert "Want me to set that up?" in result.text
+    assert "Here is the follow-through." in result.text
+    assert result.cost_usd == pytest.approx(0.03)
+
+
+async def test_reminder_suppressed_when_a_stage_tool_ran(earlier):
+    client = ScriptedClient(
+        [
+            [
+                _assistant(
+                    ToolUseBlock(
+                        id="t1",
+                        name=mcp_tool_name("stage_price_update"),
+                        input={"items": [{"listing_id": HEADPHONES_ID, "new_price": 239.0}]},
+                    ),
+                    TextBlock("Staged — review the preview to apply it."),
+                ),
+                _result(),
+            ]
+        ]
+    )
+    result = await run_turn(client, CHANGE_TEXT, toolset=earlier)
+    assert client.queries == [CHANGE_TEXT]
+    assert result.tool_calls == [mcp_tool_name("stage_price_update")]
+
+
+async def test_a_change_turn_is_reminded_before_the_hook_may_close_it_on_its_chips(
+    handlers, earlier
+):
+    (matcher,) = close_on_presentation_hook(earlier, enabled=True)[CLOSE_HOOK_EVENT]
+    (hook,) = matcher.hooks
+
+    class ChipsClient(ScriptedClient):
+        """The round the CLI would run on each pass: text, present_suggestions, the hook."""
+
+        verdicts: list[dict] = []
+
+        async def query(self, text: str) -> None:
+            await ScriptedClient.query(self, text)
+            await handlers["present_suggestions"].handler(
+                {"suggestions": ["Stage $239 on the headphones"]}
+            )
+            self.verdicts.append(await hook({"tool_calls": [{}]}, None, None))
+
+    client = ChipsClient(
+        [
+            [_assistant(TextBlock("The floor is $210; $239 clears it.")), _result()],
+            [_assistant(TextBlock("Say the word and I stage $239.")), _result()],
+        ]
+    )
+    result = await run_turn(client, CHANGE_TEXT, toolset=earlier)
+    # Unstaged, the first chips round stays open and the reminder follows; the reminded
+    # pass closes on its chips.
+    assert client.queries == [CHANGE_TEXT, STAGING_FOLLOWTHROUGH_REMINDER]
+    assert [verdict.get("continue_") for verdict in client.verdicts] == [None, False]
+    assert [event["component"] for event in result.ui] == ["suggestions"]
+
+
+async def test_reminder_suppressed_with_the_gate_off(earlier):
+    earlier.config.staging_followthrough_gate = False
     client = ScriptedClient([[_assistant(TextBlock("Want me to set that up?")), _result()]])
-    await run_turn(client, CHANGE_TEXT, toolset=toolset)
+    await run_turn(client, CHANGE_TEXT, toolset=earlier)
     assert client.queries == [CHANGE_TEXT]
 
 
-async def test_non_change_turn_is_never_reminded(toolset):
+async def test_non_change_turn_is_never_reminded(earlier):
     client = ScriptedClient([[_assistant(TextBlock("All quiet this morning.")), _result()]])
-    await run_turn(client, "Anything urgent in the queue this morning?", toolset=toolset)
+    await run_turn(client, "Anything urgent in the queue this morning?", toolset=earlier)
     assert client.queries == ["Anything urgent in the queue this morning?"]
 
 
-async def test_detector_reads_the_pre_injection_operator_text(toolset):
+async def test_detector_reads_the_pre_injection_operator_text(earlier):
     # The text trips both gates: the snapshot is appended to the outgoing query, and the
     # change cue is read from the operator's original text.
     text = "How did sales do this week — should we drop the tote price by 10%?"
@@ -354,13 +388,13 @@ async def test_detector_reads_the_pre_injection_operator_text(toolset):
             [_assistant(TextBlock("Follow-through after the reminder.")), _result()],
         ]
     )
-    await run_turn(client, text, toolset=toolset)
+    await run_turn(client, text, toolset=earlier)
     assert client.queries[0].startswith(text)
     assert MERCHANT_FENCE.open in client.queries[0]
     assert client.queries[1] == STAGING_FOLLOWTHROUGH_REMINDER
 
 
-async def test_reminded_turn_merges_tool_calls_and_ui(handlers, toolset):
+async def test_reminded_turn_merges_tool_calls_and_ui(handlers, earlier):
     # On the reminder query the client stages through the real handler, which renders
     # the change's preview card.
     await handlers["search_listings"].handler({"query": "headphones"})
@@ -400,25 +434,38 @@ async def test_reminded_turn_merges_tool_calls_and_ui(handlers, toolset):
             ],
         ]
     )
-    result = await run_turn(client, CHANGE_TEXT, toolset=toolset)
+    result = await run_turn(client, CHANGE_TEXT, toolset=earlier)
     assert client.queries == [CHANGE_TEXT, STAGING_FOLLOWTHROUGH_REMINDER]
     assert result.tool_calls == [
         mcp_tool_name("get_pricing_context"),
         mcp_tool_name("stage_price_update"),
     ]
     assert [event["component"] for event in result.ui] == ["change_preview"]
-    assert toolset.drain_ui_events() == []
+    assert earlier.drain_ui_events() == []
 
 
-async def test_reminder_failure_degrades_to_the_unreminded_result(toolset):
+async def test_reminder_failure_degrades_to_the_unreminded_result(earlier):
     client = ScriptedClient(
         [
             [_assistant(TextBlock("Want me to set that up?")), _result(0.01)],
             RuntimeError("stream dropped"),
         ]
     )
-    result = await run_turn(client, CHANGE_TEXT, toolset=toolset)
+    result = await run_turn(client, CHANGE_TEXT, toolset=earlier)
     assert client.queries == [CHANGE_TEXT, STAGING_FOLLOWTHROUGH_REMINDER]
     assert result.text == "Want me to set that up?"
     assert result.cost_usd == pytest.approx(0.01)
     assert not result.is_error
+
+
+async def test_the_default_model_gets_the_operators_text_alone(toolset):
+    text = "How did sales do this week — should we drop the tote price by 10%?"
+    client = ScriptedClient([[_assistant(TextBlock("Sales held steady.")), _result()]])
+    await run_turn(client, text, toolset=toolset)
+    assert client.queries == [text]
+
+
+def test_the_mock_backend_gets_the_callers_config():
+    config = default_config().model_copy(update={"max_discount_pct": 5.0})
+    _, toolset = make_options(config=config)
+    assert toolset.backend.config is config

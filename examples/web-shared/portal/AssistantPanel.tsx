@@ -51,7 +51,8 @@ export function AssistantPanel({
     onlyWhileBusy: true,
   });
 
-  // Scrolls a settled reply to its first card. Keyed on turnCount as well as busy so a reply
+  // Scrolls a settled reply to its first card, or to its end when both do not fit, since the
+  // reply's text and chips come after the cards. Keyed on turnCount as well as busy so a reply
   // that settles within one render still scrolls.
   useEffect(() => {
     if (chat.busy) return;
@@ -60,8 +61,10 @@ export function AssistantPanel({
     const reply = replies?.[replies.length - 1];
     if (!container || !reply) return;
     const target = reply.querySelector<HTMLElement>("[data-component]") ?? reply;
-    const top = target.getBoundingClientRect().top - container.getBoundingClientRect().top + container.scrollTop;
-    container.scrollTo({ top: Math.max(0, top - 8), behavior: "smooth" });
+    const origin = container.getBoundingClientRect().top - container.scrollTop;
+    const top = target.getBoundingClientRect().top - origin - 8;
+    const end = reply.getBoundingClientRect().bottom - origin + 8 - container.clientHeight;
+    container.scrollTo({ top: Math.max(0, top, end), behavior: "smooth" });
   }, [chat.busy, chat.turnCount, scrollRef]);
 
   const column = fullscreen ? "mx-auto w-full max-w-3xl" : "";

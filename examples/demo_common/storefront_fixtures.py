@@ -12,7 +12,7 @@ import re
 from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from shopping_agent import (
     Cart,
@@ -166,15 +166,23 @@ def options_of(variants: Iterable[Product]) -> dict[str, list[str]]:
     return options
 
 
-def unavailable_detail(product: Product, family: ProductDetails | None) -> str:
-    """The message an ``Unavailable`` add carries: what is out of stock and, for a
-    variant, which of its siblings are in stock. Ids only, so it can leave the fence."""
+def unavailable_detail(
+    product: Product,
+    family: ProductDetails | None,
+    *,
+    state: str = "is out of stock",
+    alternatives: str = "in-stock variants",
+    no_alternatives: str = "no other variant",
+) -> str:
+    """The message an ``Unavailable`` add carries: what cannot be bought and, for a
+    variant, which of its siblings can. Ids only, so it can leave the fence. A vertical
+    whose products have availability rather than stock passes its own terms."""
     label = product.product_id
     if family is not None and family.product_id != product.product_id:
-        in_stock = [v.product_id for v in family.variants if v.in_stock]
-        listed = ", ".join(in_stock[:6]) if in_stock else "no other variant"
-        return f"{label} is out of stock; in-stock variants of {family.product_id}: {listed}"
-    return f"{label} is out of stock"
+        sellable = [v.product_id for v in family.variants if v.in_stock]
+        listed = ", ".join(sellable[:6]) if sellable else no_alternatives
+        return f"{label} {state}; {alternatives} of {family.product_id}: {listed}"
+    return f"{label} {state}"
 
 
 def option_text(product: Product) -> str:
@@ -426,28 +434,38 @@ def cart_line(product: ProductDetails, quantity: int) -> CartItem:
     )
 
 
+class CartEntry(NamedTuple):
+    """What a session put in its cart: the catalog record itself and a quantity."""
+
+    product: ProductDetails
+    quantity: int
+
+
 class SessionCarts:
     """Per-session cart lines for a mock whose cart is plain state (a ticketing cart is a
     view of live holds instead). Each mock applies its own quantity rules, then ``put``s
-    the resulting line."""
+    the resulting line. A line keeps the catalog record rather than a copy of its price,
+    and ``cart`` prices every line from that record on each read, so a price the merchant
+    side changes mid-session is what the cart and the checkout card show."""
 
     def __init__(self) -> None:
-        self._lines: dict[str, dict[str, CartItem]] = {}
+        self._lines: dict[str, dict[str, CartEntry]] = {}
 
-    def lines(self, session_id: str) -> dict[str, CartItem]:
+    def lines(self, session_id: str) -> dict[str, CartEntry]:
         return self._lines.setdefault(session_id, {})
 
     def cart(self, session_id: str) -> Cart:
-        return Cart(items=list(self.lines(session_id).values()))
+        entries = self.lines(session_id).values()
+        return Cart(items=[cart_line(entry.product, entry.quantity) for entry in entries])
 
     def put(self, session_id: str, product: ProductDetails, quantity: int) -> Cart:
-        self.lines(session_id)[product.product_id] = cart_line(product, quantity)
+        self.lines(session_id)[product.product_id] = CartEntry(product, quantity)
         return self.cart(session_id)
 
     def set_quantity(self, session_id: str, product_id: str, quantity: int) -> Cart:
         lines = self.lines(session_id)
         if product_id in lines:
-            lines[product_id] = lines[product_id].model_copy(update={"quantity": quantity})
+            lines[product_id] = lines[product_id]._replace(quantity=quantity)
         return self.cart(session_id)
 
     def remove(self, session_id: str, product_id: str) -> Cart:

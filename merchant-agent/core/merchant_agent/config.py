@@ -15,7 +15,7 @@ from commerce_common.config import BaseAgentConfig, ThinkingEffort
 class MerchantAgentConfig(BaseAgentConfig):
     assistant_name: str = "the merchant assistant"
     brand_voice: str = "plain and specific, numbers first"
-    model: str = "claude-opus-5"
+    model: str = "claude-opus-5-5"
     thinking_effort: ThinkingEffort | None = "low"
 
     # -- The analysis delegate. `analysis_model` None means the main model; the hosted
@@ -63,7 +63,7 @@ class MerchantAgentConfig(BaseAgentConfig):
         "compliance_notes",
     )
     price_bearing_fields: tuple[str, ...] = ("price",)
-    listing_update_blocked_fields: tuple[str, ...] = ("price", "stock")
+    listing_update_blocked_fields: tuple[str, ...] = ("price", "stock", "status")
 
     # -- Approval (prompt). With `require_host_approval` on, apply_change succeeds only
     # for ids the host marked on MerchantSessionState.approved_change_ids; a deployment
@@ -76,14 +76,13 @@ class MerchantAgentConfig(BaseAgentConfig):
     approval_surface: str = "the host application's approval control"
     stage_shows_preview: bool = True
 
-    # -- Grounding gates (the runtimes read them). Metrics: a performance term plus a
-    # question cue forces get_business_snapshot. Follow-through: a change term (or a
-    # money or percent literal) plus an imperative cue marks the turn as a change
-    # request, and a turn that would end without a stage_* attempt, on text or on its
-    # chips, gets one reminder first; the cues exclude approval verbs so approving
-    # staged work never re-fires it. Queue: a
-    # change request that also carries an apply phrase, with nothing staged this
-    # session, forces get_pending_changes.
+    # -- Grounding gates (the runtimes read them; earlier models only). Metrics: a
+    # performance term plus a question cue forces get_business_snapshot. Follow-through: a
+    # change term (or a money or percent literal) plus an imperative cue marks the turn as
+    # a change request, and a turn that would end without a stage_* attempt, on text or on
+    # its chips, gets one reminder first; the cues exclude approval verbs so approving
+    # staged work never re-fires it. Queue: a change request that also carries an apply
+    # phrase, with nothing staged this session, forces get_pending_changes.
     metrics_grounding_gate: bool = True
     metrics_intent_terms: tuple[str, ...] = (
         "sales",
