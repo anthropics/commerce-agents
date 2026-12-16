@@ -364,7 +364,7 @@ def main() -> int:
         for name, process in processes:
             if process.poll() is not None:
                 print(f"{YELLOW}{name} exited with code {process.returncode}.{RESET}")
-                return process.returncode or 1
+                return 1 if process.returncode is None else process.returncode
         return 0
     except RuntimeError as error:
         print(f"{YELLOW}{error}{RESET}")
