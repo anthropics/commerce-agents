@@ -640,7 +640,7 @@ def check_manifests() -> None:
     try:
         for plugin in load_json(marketplace).get("plugins", []):
             source = plugin.get("source")
-            if source and not (REPO_ROOT / str(source).lstrip("./")).exists():
+            if source and not (REPO_ROOT / str(source).removeprefix("./")).exists():
                 problem(f"marketplace.json: source path missing: {source}")
         ok("marketplace.json parses and paths resolve")
     except Exception as error:
