@@ -435,7 +435,15 @@ class StreamedRound:
                 unreadable.add(tool.id)
             if not tool.server:
                 tool_uses.append(SimpleNamespace(name=tool.name, id=tool.id, input=entry["input"]))
-        content = [entry for entry in self.blocks if entry.get("type") != "text" or entry["text"]]
+        # An empty text block and a thinking block cut off before its signature are
+        # left out, as in assistant_message: the API rejects the unsigned block, and
+        # the salvaged round goes back into the conversation for the next request.
+        content = [
+            entry
+            for entry in self.blocks
+            if (entry.get("type") != "text" or entry["text"])
+            and (entry.get("type") != "thinking" or entry.get("signature"))
+        ]
         message = {"role": "assistant", "content": content} if content else None
         return message, tool_uses, unreadable
 
