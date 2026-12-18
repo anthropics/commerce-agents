@@ -44,6 +44,16 @@ from merchant_agent.types import MerchantSessionState, MetricPoint, MetricSeries
         "select sum(sales) from daily_metrics",
         "WITH t AS (SELECT * FROM listings) SELECT category, count(*) FROM t GROUP BY 1",
         "SELECT * FROM campaigns;",  # a single trailing semicolon is accepted
+        # Keywords, semicolons, and comment markers inside literals or quoted
+        # identifiers are data the query reads, not code it runs.
+        "SELECT replace(title, 'a', 'b') FROM listings",
+        "SELECT \"replace\"(title, 'a', 'b') FROM listings",
+        "SELECT * FROM listings WHERE status = 'delete'",
+        "SELECT * FROM listings WHERE note = 'a;b'",
+        "SELECT * FROM listings WHERE title LIKE '%--%'",
+        "SELECT * FROM listings WHERE note = 'it''s; delete /* x */'",
+        "SELECT 1 AS \"update\", 2 AS [delete], 3 AS `create`",
+        "SELECT ';';",
     ],
 )
 def test_allowlist_accepts_read_only_selects(sql):
@@ -70,6 +80,15 @@ def test_allowlist_accepts_read_only_selects(sql):
         "SELECT * FROM pragma_table_info('listings')",
         "SELECT load_extension('x')",
         "SELECT readfile('/etc/passwd')",
+        # Quoting a forbidden function name does not change what SQLite runs.
+        "SELECT \"load_extension\"('x')",
+        "SELECT `readfile`('/etc/passwd')",
+        "SELECT * FROM \"pragma_table_info\"('listings')",
+        "SELECT * FROM [pragma_table_info]('listings')",
+        "SELECT 1;;",  # the second semicolon is a second statement to the engine
+        "SELECT 1; ';'",
+        "WITH t AS (SELECT 1) REPLACE INTO listings VALUES (1)",
+        "SELECT replace(title, 'a', 'b'), delete FROM listings",
     ],
 )
 def test_allowlist_rejects_everything_that_is_not_one_select(sql):
