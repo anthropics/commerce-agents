@@ -220,20 +220,72 @@ _FORBIDDEN_SQL = re.compile(
 _SELECT_START = re.compile(r"^\s*(select|with)\b", re.IGNORECASE)
 
 
+def _sql_code(sql: str) -> str:
+    """``sql`` with string literals and quoted identifiers blanked to spaces, so the
+    checks below read the code around them: a status of 'delete', a note holding a
+    semicolon, or a column named "update" is data, not a keyword. A quoted identifier
+    in call position keeps its name, since SQLite runs "load_extension"('x') and
+    [pragma_table_info]('t') exactly like the unquoted spellings. Doubled quotes are
+    the escape inside a literal or a quoted identifier; a backslash is an ordinary
+    character, as SQLite and standard-conforming strings read it, so nothing here
+    blanks past the end of a literal the engine would see."""
+    out: list[str] = []
+    index = 0
+    while index < len(sql):
+        char = sql[index]
+        if char in "'\"`":
+            end = index + 1
+            while end < len(sql):
+                if sql[end] == char:
+                    if sql[end + 1 : end + 2] == char:
+                        end += 2
+                        continue
+                    break
+                end += 1
+            closed = end < len(sql)
+            stop = end + 1 if closed else len(sql)
+            if char != "'" and closed and sql[stop:].lstrip()[:1] == "(":
+                out.append(" " + sql[index + 1 : end] + " ")
+            else:
+                out.append(" " * (stop - index))
+            index = stop
+        elif char == "[":
+            end = sql.find("]", index + 1)
+            stop = len(sql) if end == -1 else end + 1
+            if end != -1 and sql[stop:].lstrip()[:1] == "(":
+                out.append(" " + sql[index + 1 : end] + " ")
+            else:
+                out.append(" " * (stop - index))
+            index = stop
+        else:
+            out.append(char)
+            index += 1
+    return "".join(out)
+
+
 def check_analysis_sql(sql: str) -> str | None:
     """Return the refusal reason when ``sql`` is not a single SELECT, else None. Comments
     are refused rather than stripped, since comment stripping is where keyword checks
-    acquire bypasses."""
+    acquire bypasses; literals and quoted identifiers are blanked first (see
+    :func:`_sql_code`), so their contents cannot trip the checks or hide code from
+    them. One trailing semicolon is accepted; a second one is a second statement."""
     if not sql or not sql.strip():
         return "empty query"
-    if "--" in sql or "/*" in sql or "*/" in sql:
+    code = _sql_code(sql)
+    if "--" in code or "/*" in code or "*/" in code:
         return "comments are not allowed in analysis queries"
-    body = sql.strip().rstrip(";").strip()
+    body = code.strip()
+    if body.endswith(";") and sql.rstrip().endswith(";"):
+        body = body[:-1].strip()
     if ";" in body:
         return "only a single statement is allowed"
     if not _SELECT_START.match(body):
         return "only SELECT statements are allowed"
-    if match := _FORBIDDEN_SQL.search(body):
+    for match in _FORBIDDEN_SQL.finditer(body):
+        # replace(...) is the scalar string function; REPLACE INTO is the write, and
+        # it is the one spelling of the word a SELECT may not carry.
+        if match.group(1).lower() == "replace" and body[match.end() :].lstrip()[:1] == "(":
+            continue
         return f"'{match.group(1).upper()}' is not allowed in analysis queries"
     return None
 
