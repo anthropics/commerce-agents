@@ -203,6 +203,24 @@ def test_a_streamed_round_rebuilds_what_arrived_and_marks_the_call_that_never_pa
     assert [block["type"] for block in message["content"]] == ["tool_use"] and not unreadable
 
 
+def test_a_salvaged_round_drops_a_thinking_block_that_never_got_its_signature():
+    """The salvaged message goes back into the conversation, so it follows the same
+    rule as a finished round: an unsigned thinking block is left out (the API
+    rejects it), a signed one stays even when empty."""
+    streamed = StreamedRound()
+    for event in [
+        _start(0, type="thinking", thinking="", signature=""),
+        _delta(0, type="thinking_delta", thinking="Two picks fit."),
+        _event("content_block_stop", 0),
+        _start(1, type="tool_use", id="tu-1", name="present_products", input={}),
+        _delta(1, type="input_json_delta", partial_json='{"picks": [Not JSON'),
+    ]:
+        streamed.feed(event)
+    message, tool_uses, unreadable = streamed.salvaged()
+    assert [block["type"] for block in message["content"]] == ["tool_use"]
+    assert [t.id for t in tool_uses] == ["tu-1"] and unreadable == {"tu-1"}
+
+
 def test_a_streamed_round_keeps_server_tool_blocks_and_counts_the_streams_usage():
     """A web search round that is abandoned replays with its server blocks (never
     dispatched, citations left out as on a finished round) and its tokens counted."""
