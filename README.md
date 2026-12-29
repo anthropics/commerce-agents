@@ -163,6 +163,13 @@ A commerce platform's own MCP server for catalog, cart, or checkout is called fr
 method server-side; on Managed Agents the manifest mounts it beside the role's server, and the
 provenance gates stay in front of every write.
 
+### AI Product Listing & Store MCP Resources
+
+Third-party and community MCP servers can provide product listing, digital design, and on-demand manufacturing capabilities for agent commerce workflows:
+
+- **[Craftsman Agent Designer MCP](https://craftsman-agent.aiagenta2z.com/mcp)**: AI Product Listing and manufacturing-on-demand platform for custom make-to-order products (3D printing, figurines, toys, jewelry, car wraps, posters).
+- **[Craftsman Agent Store MCP](https://craftsman-store.aiagenta2z.com/mcp)** ([dev endpoint](https://craftsman-store-dev.aiagenta2z.com/)): Agentic custom store endpoint for product discovery, customized catalog listings, and order placement.
+
 ## Making it yours
 
 - **Backend methods.** Each one calls your service server-side with the
